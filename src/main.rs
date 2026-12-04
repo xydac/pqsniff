@@ -956,7 +956,7 @@ fn read_pcap(path: &str, s: &mut Sniffer) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn live(iface: &str, secs: u64, s: &mut Sniffer) -> std::io::Result<()> {
+fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Result<()> {
     use filter::FILTER;
     unsafe {
         let fd = libc::socket(libc::AF_PACKET, libc::SOCK_RAW, (libc::ETH_P_ALL as u16).to_be() as i32);
@@ -982,6 +982,14 @@ fn live(iface: &str, secs: u64, s: &mut Sniffer) -> std::io::Result<()> {
         sll.sll_ifindex = idx as i32;
         if libc::bind(fd, &sll as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_ll>() as u32) < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        // Promiscuous mode for this socket only (the kernel drops it when we exit): on a switch
+        // mirror port the frames are addressed to other machines and the NIC would discard them.
+        let mr = libc::packet_mreq { mr_ifindex: idx as i32, mr_type: libc::PACKET_MR_PROMISC as u16, mr_alen: 0, mr_address: [0; 8] };
+        if promisc && libc::setsockopt(fd, libc::SOL_PACKET, libc::PACKET_ADD_MEMBERSHIP, &mr as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::packet_mreq>() as u32) < 0
+        {
+            eprintln!("pqsniff: warning: could not enable promiscuous mode: {}", std::io::Error::last_os_error());
         }
         let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
         libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void,
@@ -1013,7 +1021,7 @@ fn live(iface: &str, secs: u64, s: &mut Sniffer) -> std::io::Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn live(_: &str, _: u64, _: &mut Sniffer) -> std::io::Result<()> {
+fn live(_: &str, _: u64, _: bool, _: &mut Sniffer) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "live capture is Linux only; use -r file.pcap"))
 }
 
@@ -1043,6 +1051,8 @@ OPTIONS:
     -o, --output <file>      append JSON lines to <file> (default: standard output)
     -d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour
     -s, --seconds <n>        stop after <n> seconds (live only; default: run until killed)
+    -P, --no-promisc         don't put the interface in promiscuous mode (on a router,
+                             which already sees the traffic it forwards; saves some work)
     -v, --verbose            print packet and handshake counters to stderr every minute
     -h, --help               show this help
     -V, --version            show the version
@@ -1076,6 +1086,7 @@ networks you own or administer.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut iface, mut read, mut output, mut dir, mut secs, mut verbose) = (None, None, None, None, 0u64, false);
+    let mut promisc = true;
     let mut i = 0;
     let die = |m: String| -> ! {
         eprintln!("pqsniff: {}\nTry 'pqsniff --help'.", m);
@@ -1102,6 +1113,7 @@ fn main() {
             "-d" | "--dir" => dir = Some(val()),
             "-s" | "--seconds" => secs = val().parse().unwrap_or_else(|_| die("--seconds needs a number".into())),
             "-v" | "--verbose" => verbose = true,
+            "-P" | "--no-promisc" => promisc = false,
             _ => die(format!("unknown option '{}'", a)),
         }
         i += 1;
@@ -1128,7 +1140,7 @@ fn main() {
     let mut s = Sniffer { conns: HashMap::new(), out, verbose, pkts: 0, emitted: 0 };
     let r = match (read, iface) {
         (Some(f), _) => read_pcap(&f, &mut s),
-        (_, Some(i)) => live(&i, secs, &mut s),
+        (_, Some(i)) => live(&i, secs, promisc, &mut s),
         _ => unreachable!(),
     };
     if let Err(e) = r {

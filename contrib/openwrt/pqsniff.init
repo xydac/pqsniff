@@ -11,7 +11,7 @@ DIR=/tmp/pqsniff
 
 start_service() {
 	procd_open_instance
-	procd_set_param command /usr/bin/pqsniff -i "$IFACE" -d "$DIR"
+	procd_set_param command /usr/bin/pqsniff -i "$IFACE" -d "$DIR" --no-promisc
 	procd_set_param env TZ="$(cat /etc/TZ 2>/dev/null)"
 	procd_set_param respawn 3600 10 0
 	procd_close_instance

@@ -77,6 +77,7 @@ Pick the build for your CPU (`uname -m`):
 |---|---|
 | `aarch64` | `pqsniff-aarch64-unknown-linux-musl` |
 | `armv7l` | `pqsniff-armv7-unknown-linux-musleabihf` |
+| `armv6l` (Raspberry Pi 1, Zero, Zero W) | `pqsniff-arm-unknown-linux-musleabihf` |
 | `x86_64` | `pqsniff-x86_64-unknown-linux-musl` |
 | `mips`, `mipsel` | build from source, see [Build](#build) |
 
@@ -100,6 +101,9 @@ Use the interface that carries your LAN traffic, usually the one holding your LA
   frames carry switch tags pqsniff can't read.
 
 It has to sit where the traffic passes. A laptop on Wi-Fi only sees its own connections.
+pqsniff puts the interface into promiscuous mode for its own socket (undone when it exits),
+so a mirror port works without extra setup. On a router, which already sees what it forwards,
+`--no-promisc` skips that (the OpenWrt service does).
 
 ### 3. Try it
 
@@ -136,6 +140,39 @@ sudo sed -i 's/-i eth0/-i YOUR_INTERFACE/' /etc/systemd/system/pqsniff.service  
 sudo systemctl daemon-reload && sudo systemctl enable --now pqsniff
 ```
 
+**Raspberry Pi** (Raspberry Pi OS uses systemd, so it's the steps above with the right binary):
+
+| Pi and OS | `uname -m` | file |
+|---|---|---|
+| Pi 3, 4, 5, Zero 2 W with 64-bit Raspberry Pi OS | `aarch64` | `pqsniff-aarch64-unknown-linux-musl` |
+| Pi 2, 3, 4 with 32-bit Raspberry Pi OS | `armv7l` | `pqsniff-armv7-unknown-linux-musleabihf` |
+| Pi 1, Zero, Zero W | `armv6l` | `pqsniff-arm-unknown-linux-musleabihf` |
+
+A Pi only sees your traffic in one of these setups:
+
+- **The Pi is your router or Wi-Fi access point** (hostapd, a travel-router build): watch its LAN
+  bridge or Wi-Fi interface, e.g. `br0` or `wlan0`.
+- **The Pi is on a switch mirror port**: on a managed switch, mirror the port that goes to your
+  router onto the Pi's port and watch `eth0`. If the switch won't let the Pi use a mirrored port
+  for its own traffic, add a USB Ethernet adapter for the mirror and watch that one (`eth1`).
+- A Pi that only runs Pi-hole sees DNS, not TLS, so pqsniff has nothing to read there unless the
+  Pi is also the router.
+
+```sh
+uname -m                                   # pick the file from the table
+T=aarch64-unknown-linux-musl
+curl -LO https://github.com/xydac/pqsniff/releases/latest/download/pqsniff-$T
+curl -LO https://github.com/xydac/pqsniff/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && chmod +x pqsniff-$T && mv pqsniff-$T pqsniff
+sudo ./pqsniff -i eth0 -s 30               # browse on another device; lines should appear
+sudo install -m 755 pqsniff /usr/local/bin/
+curl -LO https://raw.githubusercontent.com/xydac/pqsniff/main/contrib/systemd/pqsniff.service
+sudo install -m 644 pqsniff.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now pqsniff
+```
+
+Even a Pi Zero keeps up: only handshake packets reach pqsniff, not the traffic itself.
+
 **Offline**, on any OS, from a capture file:
 
 ```sh
@@ -153,6 +190,7 @@ Classic pcap with Ethernet framing (`tcpdump -w` writes it). Wireshark's pcapng:
 -o, --output <file>      append JSON lines to <file> (default: standard output)
 -d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour (TZ from the environment)
 -s, --seconds <n>        stop after <n> seconds
+-P, --no-promisc         leave promiscuous mode off (routers)
 -v, --verbose            packet and handshake counters on stderr every minute
 ```
 
@@ -253,7 +291,7 @@ PQ  quic  192.0.2.15  www.example.com  X25519MLKEM768
 
 ```sh
 cargo test
-cargo build --release --target aarch64-unknown-linux-musl     # also armv7-unknown-linux-musleabihf, x86_64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl     # also armv7-/arm-unknown-linux-musleabihf, x86_64-unknown-linux-musl
 ```
 
 Static musl binaries link with the bundled `rust-lld` (`.cargo/config.toml`), so no cross C
@@ -328,7 +366,7 @@ button (from `CITATION.cff`) gives APA and BibTeX; the BibTeX is:
   author  = {Seth, Deepak},
   title   = {pqsniff: passive post-quantum TLS and QUIC handshake logger},
   year    = {2026},
-  version = {0.1.0},
+  version = {0.1.1},
   license = {MIT},
   url     = {https://github.com/xydac/pqsniff}
 }

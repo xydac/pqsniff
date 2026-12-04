@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: Seth
     given-names: Deepak
-version: 0.1.0
+version: 0.1.1
 date-released: 2026-12-03
 license: MIT
 repository-code: "https://github.com/xydac/pqsniff"
