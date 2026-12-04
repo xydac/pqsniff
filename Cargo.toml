@@ -9,7 +9,7 @@ repository = "https://github.com/xydac/pqsniff"
 readme = "README.md"
 keywords = ["tls", "quic", "post-quantum", "openwrt", "ja4"]
 categories = ["command-line-utilities", "network-programming", "cryptography"]
-exclude = ["/.github"]
+exclude = ["/.github", "/.cargo"]
 
 [dependencies]
 libc = "0.2"
