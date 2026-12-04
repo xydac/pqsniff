@@ -12,11 +12,28 @@ One static binary, about 470 KB, no libpcap, no tcpdump. On a home router it use
 one CPU core and about 0.5 MB of memory**.
 
 ```json
-{"t":1796354566.106,"proto":"quic","mac":"02:00:00:00:00:0a","client":"192.0.2.10","server":"198.51.100.20","port":443,
- "sni":"www.example.com","ja4":"q13d0311h3_55b375c5d22e_f2a83c8e78ae",
- "offered":["X25519MLKEM768","x25519","secp256r1","secp384r1","secp521r1"],"key_share":["X25519MLKEM768","x25519"],
- "client_pq":true,"alpn":["h3"],"tls":"1.3","cipher":"0x1302","chosen":"X25519MLKEM768","pq":true,"risks":[]}
+{
+  "t": 1796354566.106,
+  "proto": "quic",
+  "mac": "02:00:00:00:00:0a",
+  "client": "192.0.2.10",
+  "server": "198.51.100.20",
+  "port": 443,
+  "sni": "www.example.com",
+  "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+  "offered": ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1", "secp521r1"],
+  "key_share": ["X25519MLKEM768", "x25519"],
+  "client_pq": true,
+  "alpn": ["h3"],
+  "tls": "1.3",
+  "cipher": "0x1302",
+  "chosen": "X25519MLKEM768",
+  "pq": true,
+  "risks": []
+}
 ```
+
+(Pretty-printed here; the real output is one object per line.)
 
 ## Why
 
@@ -152,7 +169,11 @@ jq -s 'map(select(.tls)) | {connections: length, post_quantum: (map(select(.pq))
        | .percent = (100 * .post_quantum / .connections | round)' $L
 ```
 ```json
-{ "connections": 855, "post_quantum": 667, "percent": 78 }
+{
+  "connections": 855,
+  "post_quantum": 667,
+  "percent": 78
+}
 ```
 
 **HTTP/3 or plain TCP?**
