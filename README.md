@@ -15,6 +15,10 @@ a post-quantum hybrid like `X25519MLKEM768`.
 One static binary, about 470 KB, no libpcap, no tcpdump. On a home router it used **0.15% of
 one CPU core and about 0.5 MB of memory**.
 
+![pqsniff on a home router: share of post-quantum connections, and the live view](https://raw.githubusercontent.com/xydac/pqsniff/main/docs/pqsniff.png)
+
+Each connection is one JSON line:
+
 ```json
 {
   "t": 1796354566.106,
@@ -118,12 +122,43 @@ so a mirror port works without extra setup. On a router, which already sees what
 
 ### 3. Try it
 
+Run it for a minute and watch the handshakes go by. The raw output is JSON; this one command
+adds a small jq program that prints each connection as one colored line (needs `jq`:
+`apt install jq`, or `opkg install jq` / `apk add jq` on OpenWrt, where you'd also use
+`-i br-lan` and no `sudo`):
+
 ```sh
-sudo ./pqsniff -i eth0 -s 30
+sudo ./pqsniff -i eth0 -s 60 | jq -r --unbuffered '
+  def pad(n): tostring | if length < n then . + (" " * (n - length)) else .[:n-2] + "… " end;
+  def c(x): "\u001b[" + x + "m";
+  (if .pq then c("1;30;42") + " PQ " else c("1;30;43") + " -- " end) + c("0") + "  "
+  + (if .proto == "quic" then c("36") else c("90") end) + (.proto | pad(5)) + c("0")
+  + (.client | pad(15)) + ((.sni // .server) | pad(30))
+  + (if .pq then c("32") else c("33") end) + ((.chosen // "-") | pad(15)) + c("0")
+  + (if .hrr then c("90") + " hrr" + c("0") else "" end)
+  + (if (.risks | index(30)) then c("31") + " cert expired" + c("0")
+     elif (.risks | index(29)) then c("31") + " cert expiring" + c("0")
+     elif .tls == "1.2" then c("31") + " TLS 1.2" + c("0")
+     else "" end)'
 ```
 
-Open a few websites on another device: one line per connection should appear within seconds.
-Nothing at all means the wrong interface, or this machine doesn't see the traffic.
+Open a few websites on another device. Within seconds you should see something like:
+
+```
+ PQ   quic 192.0.2.15     www.example.com               X25519MLKEM768
+ PQ   tcp  192.0.2.15     api.example.com               X25519MLKEM768
+ --   tcp  192.0.2.12     mail.example.org              secp384r1       hrr
+ PQ   quic 192.0.2.23     video.example.net             X25519MLKEM768
+ --   tcp  192.0.2.31     cloud.camera.example          secp256r1       cert expiring
+ --   tcp  192.0.2.40     telemetry.example.net         x25519
+ --   tcp  192.0.2.44     plug.iot.example              secp256r1       TLS 1.2
+```
+
+Green `PQ` = post-quantum key exchange, amber `--` = not; the notes flag a retry (`hrr`), a bad
+certificate or TLS 1.2. Nothing at all means the wrong interface, or this machine doesn't see
+the traffic. Without jq, drop the pipe and you get the JSON lines.
+
+Happy with what you see? Then make it permanent:
 
 ### 4. Keep it running
 
@@ -288,15 +323,8 @@ jq -r 'select(.risks | any(. == 29 or . == 30 or . == 31 or . == 32 or . == 37))
 jq -r 'select(.risks | any(. == 36 or . == 41)) | [.client, (.sni // .server), .tls, .cipher] | @tsv' $L | sort | uniq -c
 ```
 
-**Watch live:**
-
-```sh
-sudo pqsniff -i eth0 | jq -r '"\(if .pq then "PQ" else "--" end)  \(.proto)  \(.client)  \(.sni // .server)  \(.chosen)"'
-```
-```
-PQ  quic  192.0.2.15  www.example.com  X25519MLKEM768
---  tcp   192.0.2.12  mail.example.com  secp384r1
-```
+**Watch live:** the jq program from [Try it](#3-try-it) works on stored logs too: put the log
+files after it in place of the pipe.
 
 ## Build
 
