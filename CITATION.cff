@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use pqsniff in research or reporting, please cite it as below."
+title: "pqsniff: passive post-quantum TLS and QUIC handshake logger"
+type: software
+authors:
+  - family-names: Seth
+    given-names: Deepak
+version: 0.1.0
+date-released: 2026-12-03
+license: MIT
+repository-code: "https://github.com/xydac/pqsniff"
+url: "https://xydac.com/projects/pqsniff/"
+abstract: >-
+  pqsniff reads the cleartext parts of TLS and QUIC handshakes on a Linux
+  interface or from a pcap file and logs, per connection, the key-exchange
+  groups the client offered and the one the server chose, showing whether the
+  connection uses post-quantum key exchange such as X25519MLKEM768. QUIC Initial
+  packets are decrypted with the public keys defined in RFC 9001.
+keywords:
+  - post-quantum cryptography
+  - TLS
+  - QUIC
+  - ML-KEM
+  - network measurement
+  - OpenWrt

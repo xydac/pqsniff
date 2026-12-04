@@ -318,6 +318,22 @@ This records which sites every device on the network connects to, and when. That
 and it's also a surveillance tool. Run it only on networks you own or administer, keep the logs
 local and short-lived, and tell the people who use the network.
 
+## Citing
+
+If you use pqsniff in research or reporting, please cite it. GitHub's "Cite this repository"
+button (from `CITATION.cff`) gives APA and BibTeX; the BibTeX is:
+
+```bibtex
+@software{seth_pqsniff_2026,
+  author  = {Seth, Deepak},
+  title   = {pqsniff: passive post-quantum TLS and QUIC handshake logger},
+  year    = {2026},
+  version = {0.1.0},
+  license = {MIT},
+  url     = {https://github.com/xydac/pqsniff}
+}
+```
+
 ## License
 
 MIT
