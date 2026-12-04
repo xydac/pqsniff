@@ -1,5 +1,9 @@
 # pqsniff
 
+[![crates.io](https://img.shields.io/crates/v/pqsniff.svg)](https://crates.io/crates/pqsniff)
+[![ci](https://github.com/xydac/pqsniff/actions/workflows/ci.yml/badge.svg)](https://github.com/xydac/pqsniff/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **See which TLS and QUIC connections on your network use post-quantum key exchange.**
 
 `pqsniff` is a small passive handshake logger for Linux routers (OpenWrt included) and any
@@ -71,7 +75,14 @@ Post-quantum groups recognised: `X25519MLKEM768` (0x11EC), `SecP256r1MLKEM768`,
 
 ### 1. Get the binary
 
-Pick the build for your CPU (`uname -m`):
+**With Rust installed** (any Linux, or macOS for reading pcap files):
+
+```sh
+cargo install pqsniff
+```
+
+**Or a prebuilt static binary**, the easy route on routers and Raspberry Pis. Pick the build
+for your CPU (`uname -m`):
 
 | `uname -m` | file |
 |---|---|
