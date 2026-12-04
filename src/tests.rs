@@ -1,0 +1,361 @@
+//! Tests: RFC 9001 key vectors, JA4 known answer, X.509 parsing, and end-to-end runs of
+//! synthetic packets through the sniffer (TCP split ClientHello, HelloRetryRequest, a bad
+//! TLS 1.2 certificate, and an encrypted QUIC Initial with out-of-order CRYPTO frames).
+
+use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+// ------------------------------------------------------------------ fixtures
+const CERT: &[u8] = include_bytes!("../tests/data/selfsigned-expired.der");
+
+#[derive(Clone, Default)]
+struct Buf(Rc<RefCell<Vec<u8>>>);
+impl Write for Buf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sniffer() -> (Sniffer, Buf) {
+    let buf = Buf::default();
+    (Sniffer { conns: HashMap::new(), out: Out::Stream(Box::new(buf.clone())), verbose: false, pkts: 0, emitted: 0 }, buf)
+}
+fn lines(b: &Buf) -> Vec<String> {
+    String::from_utf8(b.0.borrow().clone()).unwrap().lines().map(String::from).collect()
+}
+
+const CLIENT: [u8; 4] = [192, 0, 2, 10];
+const SERVER: [u8; 4] = [198, 51, 100, 20];
+
+fn frame(src: [u8; 4], sport: u16, dst: [u8; 4], dport: u16, udp: bool, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, src[3], 0x08, 0x00];
+    let l4 = if udp { 8 } else { 20 };
+    let total = (20 + l4 + payload.len()) as u16;
+    f.extend_from_slice(&[0x45, 0, (total >> 8) as u8, total as u8, 0, 0, 0x40, 0, 64, if udp { 17 } else { 6 }, 0, 0]);
+    f.extend_from_slice(&src);
+    f.extend_from_slice(&dst);
+    f.extend_from_slice(&sport.to_be_bytes());
+    f.extend_from_slice(&dport.to_be_bytes());
+    if udp {
+        f.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        f.extend_from_slice(&[0, 0]);
+    } else {
+        f.extend_from_slice(&seq.to_be_bytes());
+        f.extend_from_slice(&[0, 0, 0, 0, 0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+    }
+    f.extend_from_slice(payload);
+    f
+}
+
+fn v8(b: &[u8]) -> Vec<u8> {
+    let mut v = vec![b.len() as u8];
+    v.extend_from_slice(b);
+    v
+}
+fn v16(b: &[u8]) -> Vec<u8> {
+    let mut v = (b.len() as u16).to_be_bytes().to_vec();
+    v.extend_from_slice(b);
+    v
+}
+fn ext(t: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = t.to_be_bytes().to_vec();
+    v.extend(v16(body));
+    v
+}
+fn hs(t: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len();
+    let mut v = vec![t, (n >> 16) as u8, (n >> 8) as u8, n as u8];
+    v.extend_from_slice(body);
+    v
+}
+fn record(t: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = vec![t, 3, 3];
+    v.extend(v16(body));
+    v
+}
+fn u16list(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_be_bytes()).collect()
+}
+
+/// ClientHello handshake message.
+fn client_hello(sni: &str, groups: &[u16], shares: &[(u16, usize)], versions: &[u16], alpn: &[&str]) -> Vec<u8> {
+    let mut b = vec![3, 3];
+    b.extend([7u8; 32]);
+    b.extend(v8(&[9u8; 32]));
+    b.extend(v16(&u16list(&[0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f])));
+    b.extend([1, 0]);
+    let mut e = vec![];
+    let mut name = vec![0];
+    name.extend(v16(sni.as_bytes()));
+    e.extend(ext(0, &v16(&name)));
+    e.extend(ext(10, &v16(&u16list(groups))));
+    if !alpn.is_empty() {
+        let l: Vec<u8> = alpn.iter().flat_map(|a| v8(a.as_bytes())).collect();
+        e.extend(ext(16, &v16(&l)));
+    }
+    e.extend(ext(13, &v16(&u16list(&[0x0403, 0x0804, 0x0401]))));
+    if !versions.is_empty() {
+        e.extend(ext(43, &v8(&u16list(versions))));
+    }
+    if !shares.is_empty() {
+        let mut ks = vec![];
+        for (g, n) in shares {
+            ks.extend(g.to_be_bytes());
+            ks.extend(v16(&vec![0x42; *n]));
+        }
+        e.extend(ext(51, &v16(&ks)));
+    }
+    b.extend(v16(&e));
+    hs(1, &b)
+}
+
+/// ServerHello handshake message. `share`: (group, key length); key length 0 = HRR form.
+fn server_hello(tls13: bool, hrr: bool, cipher: u16, share: Option<(u16, usize)>) -> Vec<u8> {
+    let mut b = vec![3, 3];
+    b.extend(if hrr { HRR_RANDOM } else { [5u8; 32] });
+    b.extend(v8(&[8u8; 32])); // a different session id: not a resumption
+    b.extend(cipher.to_be_bytes());
+    b.push(0);
+    let mut e = vec![];
+    if tls13 {
+        e.extend(ext(43, &[3, 4]));
+    }
+    if let Some((g, n)) = share {
+        let mut s = g.to_be_bytes().to_vec();
+        if !hrr {
+            s.extend(v16(&vec![0x24; n]));
+        }
+        e.extend(ext(51, &s));
+    }
+    if !e.is_empty() {
+        b.extend(v16(&e));
+    }
+    hs(2, &b)
+}
+
+fn tcp_conn(s: &mut Sniffer, t: f64, client_segments: &[Vec<u8>], server_segments: &[Vec<u8>]) {
+    let mut seq = 1000u32;
+    for seg in client_segments {
+        s.packet(t, &frame(CLIENT, 50000, SERVER, 443, false, seq, seg));
+        seq = seq.wrapping_add(seg.len() as u32);
+    }
+    let mut seq = 9000u32;
+    for seg in server_segments {
+        s.packet(t + 0.02, &frame(SERVER, 443, CLIENT, 50000, false, seq, seg));
+        seq = seq.wrapping_add(seg.len() as u32);
+    }
+}
+
+// ------------------------------------------------------------------ unit tests
+#[test]
+fn quic_initial_keys_rfc9001_a1() {
+    let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+    let (c, s) = quic::keys(quic::V1, &dcid);
+    assert_eq!(hex(&c.key), "1f369613dd76d5467730efcbe3b1a22d");
+    assert_eq!(hex(&c.iv), "fa044b2f42a3fd3b46fb255c");
+    assert_eq!(hex(&c.hp), "9f50449e04a0e810283a1e9933adedd2");
+    assert_eq!(hex(&s.key), "cf3a5331653c364c88f0f379b6067e37");
+    assert_eq!(hex(&s.iv), "0ac1493ca1905853b0bba03e");
+    assert_eq!(hex(&s.hp), "c206b8d9b9f0f37644430b490eeaa314");
+}
+
+#[test]
+fn ja4_known_cipher_hash() {
+    // FoxIO's JA4 example cipher list -> JA4_b
+    assert_eq!(sha12("002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9"), "8daaf6152771");
+}
+
+#[test]
+fn ja4_parts() {
+    let m = client_hello("example.com", &[0x1a1a, 0x11ec, 0x001d], &[(0x11ec, 1216)], &[0x0304, 0x0303], &["http/1.1", "h2"]);
+    let ch = parse_client_hello(&m[4..]).unwrap();
+    let j = ja4(&ch, false);
+    // 5 ciphers, 6 extensions, first ALPN "http/1.1" -> "h1" (first and last character)
+    assert!(j.starts_with("t13d0506h1_"), "{}", j);
+    assert_eq!(ja4(&ch, true)[..1], *"q");
+    assert_eq!(ch.groups, vec![0x11ec, 0x001d], "GREASE dropped");
+}
+
+#[test]
+fn x509_fields_and_hostnames() {
+    let c = x509::parse(CERT).unwrap();
+    assert_eq!(c.subject, "C=US, O=pqsniff test, CN=test.example");
+    assert_eq!(c.issuer, c.subject);
+    assert!(c.self_signed);
+    assert_eq!(c.not_before, 1_577_836_800); // 2020-01-01
+    assert_eq!(c.not_after, 1_609_459_200); // 2021-01-01
+    assert!(x509::matches(&c, "test.example"));
+    assert!(x509::matches(&c, "TEST.example."));
+    assert!(x509::matches(&c, "a.wild.example"));
+    assert!(!x509::matches(&c, "b.a.wild.example"), "wildcard covers one label only");
+    assert!(!x509::matches(&c, "wild.example"));
+    assert!(x509::matches(&c, "192.0.2.7"));
+    assert!(!x509::matches(&c, "other.example"));
+}
+
+#[test]
+fn group_names() {
+    assert_eq!(group_name(0x11ec), "X25519MLKEM768");
+    assert!(is_pq(0x11ec) && is_pq(0x6399) && !is_pq(0x001d));
+    assert!(is_grease(0x3a3a) && !is_grease(0x3a3b));
+}
+
+// ------------------------------------------------------------------ end to end
+#[test]
+fn tcp_post_quantum_split_client_hello() {
+    let (mut s, out) = sniffer();
+    let ch = record(22, &client_hello("example.com", &[0x2a2a, 0x11ec, 0x001d], &[(0x11ec, 1216), (0x001d, 32)], &[0x0304], &["h2"]));
+    assert!(ch.len() > 1400, "a post-quantum ClientHello needs two segments");
+    let sh = record(22, &server_hello(true, false, 0x1302, Some((0x11ec, 1120))));
+    tcp_conn(&mut s, 1_700_000_000.0, &[ch[..1000].to_vec(), ch[1000..].to_vec()], &[sh[..700].to_vec(), sh[700..].to_vec()]);
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{:?}", l);
+    let j = &l[0];
+    for want in [
+        "\"proto\":\"tcp\"",
+        "\"sni\":\"example.com\"",
+        "\"offered\":[\"X25519MLKEM768\",\"x25519\"]",
+        "\"key_share\":[\"X25519MLKEM768\",\"x25519\"]",
+        "\"client_pq\":true",
+        "\"tls\":\"1.3\"",
+        "\"chosen\":\"X25519MLKEM768\",\"pq\":true",
+        "\"risks\":[]",
+    ] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+}
+
+#[test]
+fn tcp_hello_retry_request() {
+    let (mut s, out) = sniffer();
+    let ch = record(22, &client_hello("retry.example", &[0x001d, 0x11ec], &[(0x001d, 32)], &[0x0304], &[]));
+    let mut srv = record(22, &server_hello(true, true, 0x1301, Some((0x11ec, 0))));
+    srv.extend(record(20, &[1])); // middlebox-compatibility CCS
+    srv.extend(record(22, &server_hello(true, false, 0x1301, Some((0x11ec, 1120)))));
+    tcp_conn(&mut s, 1_700_000_000.0, &[ch], &[srv]);
+    let j = &lines(&out)[0];
+    assert!(j.contains("\"chosen\":\"X25519MLKEM768\",\"pq\":true") && j.contains("\"hrr\":true"), "{}", j);
+}
+
+#[test]
+fn tcp_tls12_certificate_risks() {
+    let (mut s, out) = sniffer();
+    let ch = record(22, &client_hello("other.example", &[0x001d, 0x0017], &[], &[], &["http/1.1"]));
+    let mut certs = vec![];
+    let n = CERT.len();
+    certs.extend([(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+    certs.extend_from_slice(CERT);
+    let mut list = vec![(certs.len() >> 16) as u8, (certs.len() >> 8) as u8, certs.len() as u8];
+    list.extend(certs);
+    let mut flight = server_hello(false, false, 0xc02b, None);
+    flight.extend(hs(11, &list));
+    flight.extend(hs(12, &[3, 0x00, 0x17, 65])); // ECDHE, named_curve secp256r1 (rest of the message ignored)
+    flight.extend(hs(14, &[]));
+    tcp_conn(&mut s, 1_700_000_000.0, &[ch], &[record(22, &flight)]);
+    let j = &lines(&out)[0];
+    for want in [
+        "\"tls\":\"1.2\"",
+        "\"chosen\":\"secp256r1\",\"pq\":false",
+        "\"issuer_dn\":\"C=US, O=pqsniff test, CN=test.example\"",
+        "\"server_cn\":\"test.example\"",
+        "\"risks\":[30,31,37]", // expired, hostname mismatch, self-signed
+    ] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+}
+
+#[test]
+fn tcp_not_tls_is_ignored() {
+    let (mut s, out) = sniffer();
+    tcp_conn(&mut s, 1.0, &[b"GET / HTTP/1.1\r\n\r\n".to_vec()], &[b"HTTP/1.1 200 OK\r\n\r\n".to_vec()]);
+    s.gc(f64::MAX);
+    assert!(lines(&out).is_empty());
+}
+
+#[test]
+fn client_hello_without_answer_still_logged() {
+    let (mut s, out) = sniffer();
+    let ch = record(22, &client_hello("silent.example", &[0x001d], &[(0x001d, 32)], &[0x0304], &[]));
+    tcp_conn(&mut s, 1.0, &[ch], &[]);
+    assert!(lines(&out).is_empty(), "waits for the server");
+    s.gc(f64::MAX);
+    assert!(lines(&out)[0].contains("\"server_hello\":false"));
+}
+
+// ------------------------------------------------------------------ QUIC
+fn varint(v: usize) -> Vec<u8> {
+    if v < 64 {
+        vec![v as u8]
+    } else {
+        vec![0x40 | (v >> 8) as u8, v as u8]
+    }
+}
+fn crypto_frame(off: usize, data: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x06];
+    f.extend(varint(off));
+    f.extend(varint(data.len()));
+    f.extend_from_slice(data);
+    f
+}
+
+/// Build a protected QUIC v1 Initial packet (the inverse of quic::open).
+fn seal(k: &QuicKeys, dcid: &[u8], scid: &[u8], pn: u32, frames: &[u8]) -> Vec<u8> {
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes128Gcm, Nonce};
+    let mut plain = frames.to_vec();
+    plain.resize(plain.len().max(1162), 0); // PADDING, like a real 1200-byte Initial
+    let len = 4 + plain.len() + 16;
+    let mut h = vec![0xc3, 0, 0, 0, 1]; // long header, Initial, 4-byte packet number
+    h.extend(v8(dcid));
+    h.extend(v8(scid));
+    h.push(0); // no token
+    h.extend([0x40 | (len >> 8) as u8, len as u8]);
+    let pn_off = h.len();
+    h.extend(pn.to_be_bytes());
+    let mut nonce = k.iv;
+    for (i, b) in (pn as u64).to_be_bytes().iter().enumerate() {
+        nonce[4 + i] ^= b;
+    }
+    let ct = Aes128Gcm::new_from_slice(&k.key).unwrap().encrypt(Nonce::from_slice(&nonce), Payload { msg: &plain, aad: &h }).unwrap();
+    let mut block = aes::Block::clone_from_slice(&ct[..16]); // sample starts 4 bytes after the packet number start
+    aes::Aes128::new_from_slice(&k.hp).unwrap().encrypt_block(&mut block);
+    h[0] ^= block[0] & 0x0f;
+    for i in 0..4 {
+        h[pn_off + i] ^= block[1 + i];
+    }
+    h.extend(ct);
+    h
+}
+
+#[test]
+fn quic_initial_out_of_order_crypto_frames() {
+    let (mut s, out) = sniffer();
+    let dcid = [0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8];
+    let scid = [0x5c, 0x1d];
+    let (ck, sk) = quic::keys(quic::V1, &dcid);
+    let ch = client_hello("quic.example", &[0x11ec, 0x001d], &[(0x11ec, 1216), (0x001d, 32)], &[0x0304], &["h3"]);
+    // Chrome-style: the ClientHello split into CRYPTO frames sent in reverse order, over two packets
+    let mut p1 = crypto_frame(600, &ch[600..]);
+    p1.extend(crypto_frame(0, &[]));
+    let p2 = crypto_frame(0, &ch[..600]);
+    let sh = server_hello(true, false, 0x1301, Some((0x11ec, 1120)));
+    let t = 1_700_000_000.0;
+    s.packet(t, &frame(CLIENT, 51000, SERVER, 443, true, 0, &seal(&ck, &dcid, &scid, 0, &p1)));
+    s.packet(t, &frame(CLIENT, 51000, SERVER, 443, true, 0, &seal(&ck, &dcid, &scid, 1, &p2)));
+    assert!(lines(&out).is_empty());
+    s.packet(t + 0.03, &frame(SERVER, 443, CLIENT, 51000, true, 0, &seal(&sk, &scid, &[0xee; 8], 0, &crypto_frame(0, &sh))));
+    let j = &lines(&out)[0];
+    for want in ["\"proto\":\"quic\"", "\"sni\":\"quic.example\"", "\"alpn\":[\"h3\"]", "\"chosen\":\"X25519MLKEM768\",\"pq\":true", "\"ja4\":\"q13d"] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+}

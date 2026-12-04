@@ -1,0 +1,7 @@
+# Static musl binaries linked with the bundled rust-lld: no cross C toolchain needed.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
