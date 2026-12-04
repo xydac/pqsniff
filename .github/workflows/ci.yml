@@ -38,15 +38,34 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          path: dist
           merge-multiple: true
-      - run: sha256sum pqsniff-* > SHA256SUMS
+      - run: cd dist && sha256sum pqsniff-* > SHA256SUMS
+      # Notes = this version's section of CHANGELOG.md + the download footer.
+      # No section for this version -> GitHub's generated list of changes instead.
+      - name: Release notes
+        id: notes
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## " v "( |$)" {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          if [ -s notes.md ] && grep -q '[^[:space:]]' notes.md; then
+            sed "s/TAG/$GITHUB_REF_NAME/g" .github/release-footer.md >> notes.md
+            echo "generate=false" >> "$GITHUB_OUTPUT"
+          else
+            : > notes.md
+            echo "generate=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
+          name: pqsniff ${{ github.ref_name }}
+          body_path: notes.md
+          generate_release_notes: ${{ steps.notes.outputs.generate == 'true' }}
           files: |
-            pqsniff-*
-            SHA256SUMS
+            dist/pqsniff-*
+            dist/SHA256SUMS
 
   # crates.io via Trusted Publishing (OIDC): no long-lived token in the repo.
   # One-time setup: publish the first version by hand, then on crates.io:
