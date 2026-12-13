@@ -14,7 +14,7 @@ a post-quantum hybrid like `X25519MLKEM768`. SSH gets the same treatment: from t
 cleartext KEXINIT messages it works out the key exchange both sides settled on, such as
 `mlkem768x25519-sha256`.
 
-One static binary, about 490 KB, no libpcap, no tcpdump. On a home router it used **0.15% of
+One static binary, about 560 KB, no libpcap, no tcpdump. On a home router it used **0.15% of
 one CPU core and about 0.5 MB of memory**.
 
 ![pqsniff on a home router: share of post-quantum connections, and the live view](https://raw.githubusercontent.com/xydac/pqsniff/main/docs/pqsniff.png)
@@ -168,76 +168,74 @@ so a mirror port works without extra setup. On a router, which already sees what
 
 ### 3. Try it
 
-Run it for a minute and watch the handshakes go by. The raw output is JSON; this one command
-adds a small jq program that prints each connection as one colored line (needs `jq`:
-`apt install jq`, or `opkg install jq` / `apk add jq` on OpenWrt, where you'd also use
-`-i br-lan` and no `sudo`):
+Run it for a minute and watch the handshakes go by (on OpenWrt use `-i br-lan` and no `sudo`):
 
 ```sh
-sudo ./pqsniff -i eth0 -s 60 | jq -r --unbuffered '
-  def pad(n): tostring | if length < n then . + (" " * (n - length)) else .[:n-2] + "… " end;
-  def c(x): "\u001b[" + x + "m";
-  (if .pq then c("1;30;42") + " PQ " else c("1;30;43") + " -- " end) + c("0") + "  "
-  + (if .proto == "quic" then c("36") elif .proto == "ssh" then c("35") else c("90") end) + (.proto | pad(5)) + c("0")
-  + (.client | pad(15)) + ((.sni // .server) | pad(30))
-  + (if .pq then c("32") else c("33") end) + ((.chosen // "-") | pad(15)) + c("0")
-  + (if .hrr then c("90") + " hrr" + c("0") else "" end)
-  + (if (.risks | index(30)) then c("31") + " cert expired" + c("0")
-     elif (.risks | index(29)) then c("31") + " cert expiring" + c("0")
-     elif .tls == "1.2" then c("31") + " TLS 1.2" + c("0")
-     else "" end)'
+sudo ./pqsniff -i eth0 -s 60
 ```
 
-Open a few websites on another device. Within seconds you should see something like:
+On a terminal it prints one colored line per connection. Open a few websites or `ssh`
+somewhere from another device. Within seconds you should see something like:
 
 ```
- PQ   quic 192.0.2.15     www.example.com               X25519MLKEM768
- PQ   tcp  192.0.2.15     api.example.com               X25519MLKEM768
- --   tcp  192.0.2.12     mail.example.org              secp384r1       hrr
- PQ   quic 192.0.2.23     video.example.net             X25519MLKEM768
- --   tcp  192.0.2.31     cloud.camera.example          secp256r1       cert expiring
- --   tcp  192.0.2.40     telemetry.example.net         x25519
- --   tcp  192.0.2.44     plug.iot.example              secp256r1       TLS 1.2
+time      PQ? proto client         to                          chosen                notes
+13:49:46  PQ  quic  192.0.2.12     api.example.com             X25519MLKEM768
+13:48:37  --  tcp   192.0.2.31     mail.example.org            x25519                client has no PQ
+13:47:49  PQ  ssh   192.0.2.40     192.0.2.5:2222              mlkem768x25519-sha256 dropbear_2025.88
+13:43:54  --  tcp   192.0.2.40     mail.example.org            secp256r1             server has no PQ
+13:42:04  --  ssh   192.0.2.12     198.51.100.7:22             curve25519-sha256     OpenSSH_7.4 server has no PQ old server cipher no strict-kex
+13:39:24  --  tcp   192.0.2.15     video.example.net           -                     no answer
 ```
 
-Green `PQ` = post-quantum key exchange, amber `--` = not; the notes flag a retry (`hrr`), a bad
-certificate or TLS 1.2. Nothing at all means the wrong interface, or this machine doesn't see
-the traffic. Without jq, drop the pipe and you get the JSON lines.
+Green `PQ` = post-quantum key exchange, amber `--` = not, followed by why not: the **server**
+has no PQ (it doesn't support it, or it's TLS 1.2), the **client** has no PQ (an old phone,
+library or IoT gadget), or no answer at all. Problems are in red. Nothing at all means the
+wrong interface, or this machine doesn't see the traffic.
 
-**Just SSH?** This one shows only SSH connections, with the server's software and why a
-connection isn't post-quantum:
+**Only some of it?** Add a filter: every term must match, `!` negates.
 
 ```sh
-sudo ./pqsniff -i eth0 -s 60 | jq -r --unbuffered '
-  select(.proto == "ssh")
-  | def pad(n): tostring | if length < n then . + (" " * (n - length)) else .[:n-2] + "… " end;
-    def c(x): "\u001b[" + x + "m";
-  (if .pq then c("1;30;42") + " PQ " else c("1;30;43") + " -- " end) + c("0") + "  "
-  + (.client | pad(15)) + ("\(.server):\(.port)" | pad(22))
-  + (if .pq then c("32") else c("33") end) + ((.chosen // "-") | pad(24)) + c("0")
-  + ((.server_banner // "?" | sub("^SSH-[^-]*-"; "")) | pad(18))
-  + (if .server_kexinit == false then c("90") + " no answer" + c("0")
-     elif (.pq | not) and .client_pq and (.server_pq | not) then c("33") + " server has no PQ" + c("0")
-     elif (.pq | not) and .server_pq and (.client_pq | not) then c("33") + " client has no PQ" + c("0")
-     else "" end)
-  + (if .strict_kex == false then c("31") + " no strict-kex" + c("0") else "" end)
-  + (if (.risks | length) > 0 then c("31") + " old cipher" + c("0") else "" end)'
+sudo ./pqsniff -i eth0 -f ssh              # SSH only
+sudo ./pqsniff -i eth0 -f '!pq'            # only what isn't post-quantum
+sudo ./pqsniff -i eth0 -f 'tls risk'       # TLS with a certificate or cipher problem
+sudo ./pqsniff -i eth0 -f 192.0.2.31       # one device (IP, MAC or part of either)
 ```
 
-Then `ssh` somewhere from a device on the network:
+Keywords are `tcp`, `quic`, `ssh`, `tls` (TCP or QUIC), `pq` and `risk`. Anything else is
+matched as text against the client, MAC, server (`:22` matches the port), host name,
+negotiated group or SSH software.
+
+**A dashboard instead:** `--tui` shows the same connections full screen, plus tabs that sum
+them up. The tabs are Overview (post-quantum share per protocol, what gets negotiated, why
+not), Devices, Servers, SSH and Problems. Press `/` to type a filter as it runs, `1`-`6` or
+←→ to switch tabs, ↑↓ to scroll, `q` to quit:
+
+```sh
+sudo ./pqsniff -i eth0 --tui
+```
 
 ```
- PQ   192.0.2.15     140.82.112.4:22       mlkem768x25519-sha256   9f29bbba
- --   192.0.2.12     198.51.100.7:22       curve25519-sha256       OpenSSH_7.4        server has no PQ no strict-kex old cipher
- --   192.0.2.31     192.0.2.5:2222        curve25519-sha256       dropbear_2025.88   client has no PQ
- --   192.0.2.40     203.0.113.9:22        -                       ?                  no answer
+ pqsniff  live · eth0   5 connections   241 packets · 5 handshakes · 4s
+  1 Connections   2 Overview   3 Devices   4 Servers   5 SSH   6 Problems
+──────────────────────────────────────────────────────────────────────────────────────────
+  Post-quantum  ████████████████████████░░░░░░░░░░░░░░░░  60%   3 of 5 connections
+    tcp         ███████████████████████████░░░░░░░░░░░░░  67%   2 of 3
+    ssh         ████████████████████░░░░░░░░░░░░░░░░░░░░  50%   1 of 2
+
+  Negotiated
+    X25519MLKEM768                           2 ██████████████████████████████
+    curve25519-sha256                        1 ███████████████
+    mlkem768x25519-sha256                    1 ███████████████
+    x25519                                   1 ███████████████
+
+  Not post-quantum, because
+    client has no PQ                         2
+ / filter   1-6 ←→ tabs   ↑↓ PgUp PgDn scroll   q quit
 ```
 
-"server has no PQ" means the client offered post-quantum but the server doesn't support it,
-usually OpenSSH older than 8.5. "client has no PQ" is the reverse, e.g. an old PuTTY. "no
-strict-kex" means no Terrapin fix on one side, and "old cipher" is risk 25/26. If the screen
-stays empty, check the client really goes through this machine (see [Limits](#limits) for SSH
-inside the LAN).
+Piped into another program or written with `-o`/`-d`, the output is JSON lines instead (see
+[What it reports](#what-it-reports)). `--json` gets JSON on the terminal too. Colors follow
+`NO_COLOR`.
 
 Happy with what you see? Then make it permanent:
 
@@ -314,108 +312,72 @@ Classic pcap with Ethernet framing (`tcpdump -w` writes it). Wireshark's pcapng:
 ```
 -i, --interface <name>   interface to watch (Linux, root or CAP_NET_RAW)
 -r, --read <file>        read a pcap file instead
--o, --output <file>      append JSON lines to <file> (default: standard output)
+-R, --report <files>     dashboard over stored logs (plain text when piped)
+-o, --output <file>      append JSON lines to <file>
 -d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour (TZ from the environment; SSH lines too)
+-f, --filter <terms>     only matching connections, e.g. 'ssh !pq' (see Try it)
+-t, --tui                live dashboard
+-j, --json               JSON lines on the terminal too
 -s, --seconds <n>        stop after <n> seconds
 -P, --no-promisc         leave promiscuous mode off (routers)
 -v, --verbose            packet and handshake counters on stderr every minute
 ```
 
-## Questions jq can answer
+## Reading the logs
 
-The output is plain JSON lines, so [jq](https://jqlang.github.io/jq/) does the rest (it's
-`opkg install jq` / `apk add jq` on OpenWrt). Point `L` at your logs, e.g.
-`L=/tmp/pqsniff/*.jsonl` on OpenWrt or `L=/var/log/pqsniff/*.jsonl` with systemd.
-
-**How much of my traffic is post-quantum?**
+`--report` reads the hourly files and opens the same dashboard as `--tui`, starting on the
+Overview. Point it at your logs, e.g. `/tmp/pqsniff/*.jsonl` on OpenWrt or
+`/var/log/pqsniff/*.jsonl` with systemd:
 
 ```sh
-jq -s 'map(select(.tls)) | {connections: length, post_quantum: (map(select(.pq)) | length)}
-       | .percent = (100 * .post_quantum / .connections | round)' $L
-```
-```json
-{
-  "connections": 855,
-  "post_quantum": 667,
-  "percent": 78
-}
+pqsniff --report /tmp/pqsniff/*.jsonl
+pqsniff --report /tmp/pqsniff/*.jsonl -f 'ssh !pq'    # start with a filter; / changes it
 ```
 
-**HTTP/3 or plain TCP?**
+It reads the files one line at a time and keeps the newest 100,000 connections, so it runs on
+the router itself. Piped or redirected, it prints every tab as plain text, which works in
+cron mails and over a serial console:
 
-```sh
-jq -rs 'map(select(.tls)) | group_by(.proto)[]
-        | "\(.[0].proto)\t\(length) connections\t\(100 * (map(select(.pq)) | length) / length | round)% post-quantum"' $L
 ```
-```
-quic	367 connections	95% post-quantum
-tcp	488 connections	65% post-quantum
+$ pqsniff --report /tmp/pqsniff/*.jsonl | less
+pqsniff report: 400 connections, 2026-12-12 10:27 to 2026-12-12 13:50
+
+== Overview ==
+  Post-quantum  ████████████████░░░░░░░░░░░░░░░░░░░░░░░░  41%   163 of 400 connections
+    tcp         ████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░  30%   84 of 279
+    quic        ████████████████████████████░░░░░░░░░░░░  69%   45 of 65
+    ssh         ████████████████████████░░░░░░░░░░░░░░░░  61%   34 of 56
+  ...
+== Devices ==
+  device              last IP           conns   post-quantum     offers PQ?
+  02:00:00:00:00:12   192.0.2.12           112  ██████░░░░  56%  offers PQ
+  02:00:00:00:00:31   192.0.2.31            90  ░░░░░░░░░░   0%  never offers PQ
+  ...
+== Servers ==
+  server                        proto               conns   post-quantum     last chosen             why not PQ / problems
+  telemetry.example.net         tcp                     64  ░░░░░░░░░░   0%  secp256r1               server has no PQ
+  cloud.camera.example          tcp                     45  ░░░░░░░░░░   0%  secp256r1               server has no PQ cert expiring cert wrong host
+  ...
+== SSH ==
+  server                        software            conns   post-quantum     last chosen             why not PQ / problems
+  198.51.100.7:22               OpenSSH_7.4             11  ░░░░░░░░░░   0%  curve25519-sha256       server has no PQ old server cipher no strict-kex
+  ...
+== Problems ==
+  problem                   server                                    conns   last client
+  cert expiring             cloud.camera.example                          45  192.0.2.15
+  no strict-kex             198.51.100.7:22                               11  192.0.2.12
 ```
 
-**Which devices are behind?** (connections, % post-quantum, whether it ever offers it)
+Servers and SSH servers are listed with the most non-post-quantum connections first, so the
+top of each list is what to look at.
 
-```sh
-jq -rs 'group_by(.mac)[] | [length, (100 * (map(select(.pq)) | length) / length | round | tostring + "%"),
-        (if any(.[]; .client_pq) then "offers PQ" else "never offers PQ" end), .[0].client, .[0].mac] | @tsv' $L | sort -rn
-```
-```
-389	82%	offers PQ	192.0.2.15	02:00:00:00:00:15
-50	42%	offers PQ	192.0.2.12	02:00:00:00:00:12
-12	0%	never offers PQ	192.0.2.31	02:00:00:00:00:31
-```
-
-**Which servers turn down a post-quantum offer?**
-
-```sh
-jq -r 'select(.client_pq and .tls == "1.3" and (.pq | not)) | "\(.sni // .server)\t\(.chosen)"' $L | sort | uniq -c | sort -rn
-```
-```
-   3 mail.example.com	secp384r1
-   2 telemetry.example.net	x25519
-```
-
-**What gets negotiated?**
+**Your own questions:** the files are plain JSON lines, so [jq](https://jqlang.github.io/jq/)
+works too. Two examples that run on any jq version:
 
 ```sh
-jq -r '.chosen // "none"' $L | sort | uniq -c | sort -rn
+jq -r 'select(.pq == false) | .sni // .server' /tmp/pqsniff/*.jsonl | sort | uniq -c | sort -rn | head
+jq -r '.chosen // "none"' /tmp/pqsniff/*.jsonl | sort | uniq -c | sort -rn
 ```
-```
- 667 X25519MLKEM768
- 151 x25519
-  18 secp256r1
-  10 secp384r1
-   8 none
-```
-
-**Any certificate problems?** (TLS 1.2 and older only)
-
-```sh
-jq -r 'select(.risks | any(. == 29 or . == 30 or . == 31 or . == 32 or . == 37))
-       | [(.sni // .server), (.risks | map({"29":"expiring","30":"expired","31":"wrong-host","32":"too-long","37":"self-signed"}[tostring] // empty) | join(",")), .issuer_dn] | @tsv' $L | sort -u
-```
-```
-198.51.100.9	expiring,wrong-host	C=CN, O=Example CA Limited, CN=Example RSA OV SSL CA 2
-```
-(That one is a real pattern: a security camera calling its vendor's cloud by bare IP.)
-
-**Old TLS or weak ciphers?**
-
-```sh
-jq -r 'select(.risks | any(. == 36 or . == 41)) | [.client, (.sni // .server), .tls, .cipher] | @tsv' $L | sort | uniq -c
-```
-
-**Which SSH connections aren't post-quantum, and why?**
-
-```sh
-jq -r 'select(.proto == "ssh" and (.pq | not))
-       | [.client, .server, .port, .chosen, (if .client_pq then "client offers PQ" else "client has no PQ" end),
-          (if .server_pq then "server offers PQ" else "server has no PQ" end), .server_banner] | @tsv' $L | sort | uniq -c
-```
-
-**SSH without the Terrapin fix:** `jq -r 'select(.strict_kex == false) | [.client, .server, .server_banner] | @tsv' $L | sort -u`
-
-**Watch live:** the jq program from [Try it](#3-try-it) works on stored logs too: put the log
-files after it in place of the pipe.
 
 ## Build
 

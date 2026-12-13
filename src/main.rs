@@ -29,6 +29,8 @@ use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 mod filter;
 mod ssh;
+mod tui;
+mod view;
 mod x509;
 #[cfg(test)]
 mod tests;
@@ -535,14 +537,24 @@ mod quic {
 type Key = (IpAddr, u16, IpAddr, u16, bool);
 
 enum Out {
+    None,
     Stream(Box<dyn Write>),
     Hourly(String),
+}
+
+/// How connections are shown on the terminal, besides the JSON output.
+enum View {
+    None,
+    Text(bool), // one colored line per connection (bool: colors)
+    Tui(Box<tui::Ui>),
 }
 
 struct Sniffer {
     conns: HashMap<Key, Conn>,
     ssh: HashMap<Key, ssh::Conn>,
     out: Out,
+    view: View,
+    filter: Option<view::Filter>, // what gets written / printed (-f)
     verbose: bool,
     pkts: u64,
     emitted: u64,
@@ -592,7 +604,21 @@ fn hour_stamp(t: f64) -> String {
 
 impl Sniffer {
     fn write(&mut self, t: f64, line: &str) {
+        let rec = if self.filter.is_some() || !matches!(self.view, View::None) { view::Rec::from_json(line) } else { None };
+        let pass = match (&self.filter, &rec) {
+            (Some(f), Some(r)) => f.matches(r),
+            _ => true,
+        };
+        match (&mut self.view, rec) {
+            (View::Text(color), Some(r)) if pass => println!("{}", view::line(&r, *color)),
+            (View::Tui(ui), Some(r)) => ui.push(r), // the dashboard filters on its own
+            _ => {}
+        }
+        if !pass {
+            return;
+        }
         match &mut self.out {
+            Out::None => {}
             Out::Stream(w) => {
                 let _ = w.write_all(line.as_bytes());
                 let _ = w.flush();
@@ -1004,7 +1030,8 @@ fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Resu
         {
             eprintln!("pqsniff: warning: could not enable promiscuous mode: {}", std::io::Error::last_os_error());
         }
-        let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
+        let tui = matches!(s.view, View::Tui(_));
+        let tv = if tui { libc::timeval { tv_sec: 0, tv_usec: 100_000 } } else { libc::timeval { tv_sec: 1, tv_usec: 0 } };
         libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::timeval>() as u32);
         let start = now();
@@ -1021,7 +1048,14 @@ fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Resu
                 s.gc(t);
                 last_gc = t;
             }
-            if s.verbose && t - last_stats > 60.0 {
+            if let View::Tui(ui) = &mut s.view {
+                ui.status = format!("{} packets · {} handshakes · {}s", s.pkts, s.emitted, (t - start) as u64);
+                if ui.tick(t) {
+                    s.gc(f64::MAX);
+                    return Ok(());
+                }
+            }
+            if s.verbose && !tui && t - last_stats > 60.0 {
                 last_stats = t;
                 eprintln!("pqsniff: {} packets, {} tracked, {} handshakes", s.pkts, s.conns.len() + s.ssh.len(), s.emitted);
             }
@@ -1058,6 +1092,10 @@ worked out from their cleartext KEXINIT lists. Nothing after the handshake is ke
 USAGE:
     pqsniff -i <interface> [options]      watch live traffic (Linux, root or CAP_NET_RAW)
     pqsniff -r <capture.pcap> [options]   read a capture file (any OS)
+    pqsniff --report <logs.jsonl>...      summarize stored logs (any OS)
+
+On a terminal it prints one colored line per connection; piped or with -o/-d it
+writes JSON lines. --tui shows a live dashboard instead.
 
 OPTIONS:
     -i, --interface <name>   interface to watch, e.g. eth0 (OpenWrt: br-lan, the LAN bridge)
@@ -1067,6 +1105,12 @@ OPTIONS:
     -s, --seconds <n>        stop after <n> seconds (live only; default: run until killed)
     -P, --no-promisc         don't put the interface in promiscuous mode (on a router,
                              which already sees the traffic it forwards; saves some work)
+    -f, --filter <terms>     show/write only matching connections; all terms must match,
+                             ! negates: tcp quic ssh tls pq risk, or any text (IP, MAC,
+                             host name, :port, group). e.g. -f 'ssh !pq', -f 'tls risk'
+    -t, --tui                live dashboard: tabs, scrolling, filter with /, q quits
+    -R, --report <files>     dashboard over stored JSON logs (plain text when piped)
+    -j, --json               JSON lines on the terminal too
     -v, --verbose            print packet and handshake counters to stderr every minute
     -h, --help               show this help
     -V, --version            show the version
@@ -1096,7 +1140,9 @@ SSH LINES (proto: ssh):
     risks        25 client / 26 server offers an obsolete cipher or speaks SSH 1
 
 EXAMPLES:
-    pqsniff -i eth0                           # print to the terminal
+    pqsniff -i eth0                           # colored lines on the terminal
+    pqsniff -i eth0 --tui -f ssh              # dashboard, SSH only
+    pqsniff --report /tmp/pqsniff/*.jsonl     # what the logs say
     pqsniff -i eth0 -s 30                     # quick look: stop after 30 seconds
     pqsniff -i eth0 -d /var/log/pqsniff       # hourly files, run as a service
     pqsniff -r capture.pcap | jq -r .pq | sort | uniq -c
@@ -1108,7 +1154,7 @@ networks you own or administer.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut iface, mut read, mut output, mut dir, mut secs, mut verbose) = (None, None, None, None, 0u64, false);
-    let mut promisc = true;
+    let (mut promisc, mut json, mut tui_mode, mut filter, mut report) = (true, false, false, None, None::<Vec<String>>);
     let mut i = 0;
     let die = |m: String| -> ! {
         eprintln!("pqsniff: {}\nTry 'pqsniff --help'.", m);
@@ -1116,6 +1162,13 @@ fn main() {
     };
     while i < args.len() {
         let a = args[i].as_str();
+        if let Some(files) = &mut report {
+            if !a.starts_with('-') {
+                files.push(a.to_string());
+                i += 1;
+                continue;
+            }
+        }
         let mut val = || {
             i += 1;
             args.get(i).cloned().unwrap_or_else(|| die(format!("{} needs a value", a)))
@@ -1134,18 +1187,50 @@ fn main() {
             "-o" | "--output" => output = Some(val()),
             "-d" | "--dir" => dir = Some(val()),
             "-s" | "--seconds" => secs = val().parse().unwrap_or_else(|_| die("--seconds needs a number".into())),
+            "-f" | "--filter" => filter = Some(val()),
             "-v" | "--verbose" => verbose = true,
             "-P" | "--no-promisc" => promisc = false,
+            "-j" | "--json" => json = true,
+            "-t" | "--tui" => tui_mode = true,
+            "-R" | "--report" => report = Some(vec![]),
             _ => die(format!("unknown option '{}'", a)),
         }
         i += 1;
     }
+    let color = tui::color_ok();
+
+    if let Some(files) = report {
+        if files.is_empty() {
+            die("--report needs log files, e.g. /tmp/pqsniff/*.jsonl".into());
+        }
+        let mut ui = tui::Ui::new(format!("report · {} file{}", files.len(), if files.len() == 1 { "" } else { "s" }), filter.as_deref().unwrap_or(""));
+        ui.start_on(1);
+        for f in &files {
+            let text = std::fs::read_to_string(f).unwrap_or_else(|e| die(format!("{}: {}", f, e)));
+            for l in text.lines() {
+                if let Some(r) = view::Rec::from_json(l) {
+                    ui.push(r);
+                }
+            }
+        }
+        if !json && tui::is_tty(0) && tui::is_tty(1) {
+            ui.run();
+        } else {
+            print!("{}", view::report_text(&ui.records(), color && tui::is_tty(1)));
+        }
+        return;
+    }
+
     if iface.is_some() == read.is_some() {
-        die("give either -i <interface> or -r <file>".into());
+        die("give either -i <interface> or -r <file> (or --report <logs>)".into());
     }
     if output.is_some() && dir.is_some() {
         die("use -o or -d, not both".into());
     }
+    if tui_mode && !(tui::is_tty(0) && tui::is_tty(1)) {
+        die("--tui needs a terminal".into());
+    }
+    let to_file = output.is_some() || dir.is_some();
     let out = match (output, dir) {
         (Some(p), _) => match std::fs::OpenOptions::new().create(true).append(true).open(&p) {
             Ok(f) => Out::Stream(Box::new(f)),
@@ -1157,9 +1242,23 @@ fn main() {
             }
             Out::Hourly(d)
         }
+        // On a terminal show readable lines (or the dashboard); JSON when piped or with --json.
+        _ if tui_mode || (!json && tui::is_tty(1)) => Out::None,
         _ => Out::Stream(Box::new(std::io::stdout())),
     };
-    let mut s = Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out, verbose, pkts: 0, emitted: 0 };
+    let view = if tui_mode {
+        let title = match (&read, &iface) {
+            (Some(f), _) => format!("file · {}", f.rsplit('/').next().unwrap_or(f)),
+            (_, i) => format!("live · {}", i.as_deref().unwrap_or("")),
+        };
+        View::Tui(Box::new(tui::Ui::new(title, filter.as_deref().unwrap_or(""))))
+    } else if !to_file && !json && tui::is_tty(1) {
+        println!("{}", tui::legend(color));
+        View::Text(color)
+    } else {
+        View::None
+    };
+    let mut s = Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out, view, filter: filter.as_deref().map(view::Filter::new), verbose, pkts: 0, emitted: 0 };
     let r = match (read, iface) {
         (Some(f), _) => read_pcap(&f, &mut s),
         (_, Some(i)) => live(&i, secs, promisc, &mut s),
@@ -1169,7 +1268,12 @@ fn main() {
         eprintln!("pqsniff: {}", e);
         std::process::exit(1);
     }
-    if s.verbose {
+    if let View::Tui(ui) = &mut s.view {
+        if !ui.quit {
+            ui.status = format!("{} packets · {} handshakes · finished", s.pkts, s.emitted);
+            ui.run();
+        }
+    } else if s.verbose {
         eprintln!("pqsniff: {} packets, {} handshakes", s.pkts, s.emitted);
     }
 }
