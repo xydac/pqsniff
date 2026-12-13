@@ -1,7 +1,8 @@
 //! Tests: RFC 9001 key vectors, JA4 known answer, X.509 parsing, and end-to-end runs of
 //! synthetic packets through the sniffer (TCP split ClientHello, HelloRetryRequest, a bad
 //! TLS 1.2 certificate, an encrypted QUIC Initial with out-of-order CRYPTO frames, and SSH
-//! banners + KEXINIT: negotiation, client/server roles, a KEXINIT cut short by the filter).
+//! banners + KEXINIT: negotiation, client/server roles, a KEXINIT cut short by the filter),
+//! and the readable views: reading our JSON back, filters, colored lines, the report.
 
 use super::*;
 use std::cell::RefCell;
@@ -28,7 +29,7 @@ impl Write for Buf {
 
 fn sniffer() -> (Sniffer, Buf) {
     let buf = Buf::default();
-    (Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out: Out::Stream(Box::new(buf.clone())), verbose: false, pkts: 0, emitted: 0 }, buf)
+    (Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out: Out::Stream(Box::new(buf.clone())), view: View::None, filter: None, verbose: false, pkts: 0, emitted: 0 }, buf)
 }
 fn lines(b: &Buf) -> Vec<String> {
     String::from_utf8(b.0.borrow().clone()).unwrap().lines().map(String::from).collect()
@@ -548,4 +549,68 @@ fn ssh_lookalike_payloads_ignored() {
     s.packet(1.0, &frame(CLIENT, 50001, SERVER, 8080, false, 1, b"SSH-is-not-a-banner without newline"));
     s.gc(100.0);
     assert!(lines(&out).is_empty());
+}
+
+// ------------------------------------------------------------------ views
+fn ssh_line() -> String {
+    let (mut s, out) = sniffer();
+    let c = [b"SSH-2.0-OpenSSH_10.0\r\n".to_vec(), kx(&lists(PQ_KEX_C, HOSTKEYS, CIPHERS, MACS))].concat();
+    let sv = [b"SSH-2.0-OpenSSH_7.4\r\n".to_vec(), kx(&lists("curve25519-sha256", "ssh-ed25519", "aes128-ctr,3des-cbc", MACS))].concat();
+    ssh_conn(&mut s, 1_700_000_000.0, 50000, 22, &[Some(c)], &[Some(sv)]);
+    lines(&out).remove(0)
+}
+fn tls_line() -> String {
+    let (mut s, out) = sniffer();
+    let ch = record(22, &client_hello("example.com", &[0x11ec, 0x001d], &[(0x11ec, 1216)], &[0x0304], &["h2"]));
+    let sh = record(22, &server_hello(true, false, 0x1302, Some((0x11ec, 1120))));
+    tcp_conn(&mut s, 1_700_000_000.0, &[ch], &[sh]);
+    lines(&out).remove(0)
+}
+
+#[test]
+fn view_json_reader() {
+    use view::J;
+    assert_eq!(view::parse_json(r#"{"a":[1,-2.5,"x\"é"],"b":null,"c":true}"#), Some(J::O(vec![
+        ("a".into(), J::A(vec![J::N(1.0), J::N(-2.5), J::S("x\"é".into())])),
+        ("b".into(), J::Null),
+        ("c".into(), J::B(true)),
+    ])));
+    assert_eq!(view::parse_json("{\"a\":"), None);
+    // our own lines read back
+    let t = view::Rec::from_json(&tls_line()).unwrap();
+    assert_eq!((t.proto, t.sni.as_str(), t.chosen.as_deref(), t.pq, t.answered), (view::Proto::Tcp, "example.com", Some("X25519MLKEM768"), true, true));
+    assert_eq!(t.t, 1_700_000_000.0);
+    let s = view::Rec::from_json(&ssh_line()).unwrap();
+    assert_eq!((s.proto, s.software.as_str(), s.chosen.as_deref(), s.pq), (view::Proto::Ssh, "OpenSSH_7.4", Some("curve25519-sha256"), false));
+    assert_eq!(s.reason(), Some("server has no PQ"));
+    assert_eq!(s.problems(), vec!["old server cipher", "no strict-kex"]);
+    assert_eq!(s.target(), "198.51.100.20:22");
+}
+
+#[test]
+fn view_filters() {
+    let t = view::Rec::from_json(&tls_line()).unwrap();
+    let s = view::Rec::from_json(&ssh_line()).unwrap();
+    let m = |f: &str, r: &view::Rec| view::Filter::new(f).matches(r);
+    assert!(m("", &t) && m("  ", &s));
+    assert!(m("tls pq", &t) && !m("ssh", &t) && m("tcp", &t) && !m("quic", &t));
+    assert!(m("ssh !pq risk", &s) && !m("!risk", &s));
+    assert!(m("EXAMPLE.com", &t) && m("192.0.2.10", &s) && m(":22", &s) && m("openssh_7", &s) && m("02:00", &s));
+    assert!(!m("example.com", &s) && m("!example.com", &s));
+}
+
+#[test]
+fn view_lines_and_report() {
+    let s = view::Rec::from_json(&ssh_line()).unwrap();
+    let plain = view::line(&s, false);
+    assert!(plain.contains(" --  ssh   192.0.2.10") && plain.contains("curve25519-sha256") && plain.ends_with("server has no PQ old server cipher no strict-kex"), "{}", plain);
+    let colored = view::line(&s, true);
+    assert!(colored.contains("\x1b[") && view::fit(&colored, 20).matches(|c: char| !c.is_control()).count() >= 20);
+    assert_eq!(view::fit("\x1b[31mabcdef\x1b[0m", 3), "\x1b[31mabc\x1b[0m");
+    assert_eq!(view::pad("abcdef", 4), "ab… ");
+    let t = view::Rec::from_json(&tls_line()).unwrap();
+    let r = view::report_text(&[t, s], false);
+    for want in ["2 connections", "Post-quantum", " 50%", "example.com", "198.51.100.20:22", "OpenSSH_7.4", "old server cipher", "1 connections with problems"] {
+        assert!(r.contains(want), "missing {} in\n{}", want, r);
+    }
 }
