@@ -204,6 +204,41 @@ Green `PQ` = post-quantum key exchange, amber `--` = not; the notes flag a retry
 certificate or TLS 1.2. Nothing at all means the wrong interface, or this machine doesn't see
 the traffic. Without jq, drop the pipe and you get the JSON lines.
 
+**Just SSH?** This one shows only SSH connections, with the server's software and why a
+connection isn't post-quantum:
+
+```sh
+sudo ./pqsniff -i eth0 -s 60 | jq -r --unbuffered '
+  select(.proto == "ssh")
+  | def pad(n): tostring | if length < n then . + (" " * (n - length)) else .[:n-2] + "… " end;
+    def c(x): "\u001b[" + x + "m";
+  (if .pq then c("1;30;42") + " PQ " else c("1;30;43") + " -- " end) + c("0") + "  "
+  + (.client | pad(15)) + ("\(.server):\(.port)" | pad(22))
+  + (if .pq then c("32") else c("33") end) + ((.chosen // "-") | pad(24)) + c("0")
+  + ((.server_banner // "?" | sub("^SSH-[^-]*-"; "")) | pad(18))
+  + (if .server_kexinit == false then c("90") + " no answer" + c("0")
+     elif (.pq | not) and .client_pq and (.server_pq | not) then c("33") + " server has no PQ" + c("0")
+     elif (.pq | not) and .server_pq and (.client_pq | not) then c("33") + " client has no PQ" + c("0")
+     else "" end)
+  + (if .strict_kex == false then c("31") + " no strict-kex" + c("0") else "" end)
+  + (if (.risks | length) > 0 then c("31") + " old cipher" + c("0") else "" end)'
+```
+
+Then `ssh` somewhere from a device on the network:
+
+```
+ PQ   192.0.2.15     140.82.112.4:22       mlkem768x25519-sha256   9f29bbba
+ --   192.0.2.12     198.51.100.7:22       curve25519-sha256       OpenSSH_7.4        server has no PQ no strict-kex old cipher
+ --   192.0.2.31     192.0.2.5:2222        curve25519-sha256       dropbear_2025.88   client has no PQ
+ --   192.0.2.40     203.0.113.9:22        -                       ?                  no answer
+```
+
+"server has no PQ" means the client offered post-quantum but the server doesn't support it,
+usually OpenSSH older than 8.5. "client has no PQ" is the reverse, e.g. an old PuTTY. "no
+strict-kex" means no Terrapin fix on one side, and "old cipher" is risk 25/26. If the screen
+stays empty, check the client really goes through this machine (see [Limits](#limits) for SSH
+inside the LAN).
+
 Happy with what you see? Then make it permanent:
 
 ### 4. Keep it running
