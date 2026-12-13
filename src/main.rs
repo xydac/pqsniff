@@ -1,4 +1,4 @@
-//! pqsniff — passive post-quantum TLS / QUIC handshake logger.
+//! pqsniff — passive post-quantum TLS / QUIC / SSH handshake logger.
 //!
 //! Watches an interface (or reads a pcap file) for the two handshake messages that are
 //! still sent in the clear and prints one JSON line per connection:
@@ -15,6 +15,9 @@
 //! it), and nDPI/netifyd-numbered risk ids (expired / expiring / mismatched / self-signed /
 //! too-long certificate, obsolete TLS, weak cipher, no SNI).
 //!
+//! SSH (`ssh.rs`): the version banners and KEXINIT lists are in the clear too; the chosen key
+//! exchange, host key and cipher are worked out from them, plus HASSH fingerprints.
+//!
 //! See `pqsniff --help` and README.md.
 
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +28,7 @@ use std::net::IpAddr;
 
 #[cfg(target_os = "linux")]
 mod filter;
+mod ssh;
 mod x509;
 #[cfg(test)]
 mod tests;
@@ -319,10 +323,11 @@ impl Stream {
             }
         }
     }
-    /// The stream starts at the first segment that begins a TLS handshake record.
-    fn put_tcp(&mut self, seq: u32, bytes: &[u8]) {
+    /// The stream starts at the first segment for which `start` holds (a TLS handshake record,
+    /// an SSH banner); earlier segments are ignored.
+    fn put_tcp(&mut self, seq: u32, bytes: &[u8], start: fn(&[u8]) -> bool) {
         if self.base.is_none() {
-            if bytes.len() < 2 || bytes[0] != 22 || bytes[1] != 3 {
+            if !start(bytes) {
                 return;
             }
             self.base = Some(seq);
@@ -333,6 +338,10 @@ impl Stream {
             self.put(off, bytes);
         }
     }
+}
+
+fn starts_tls_record(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] == 22 && b[1] == 3
 }
 
 struct QuicKeys {
@@ -532,6 +541,7 @@ enum Out {
 
 struct Sniffer {
     conns: HashMap<Key, Conn>,
+    ssh: HashMap<Key, ssh::Conn>,
     out: Out,
     verbose: bool,
     pkts: u64,
@@ -767,6 +777,7 @@ impl Sniffer {
             self.emit(k); // a ClientHello with no ServerHello still gets a line
             self.conns.remove(&k);
         }
+        self.ssh_gc(now);
     }
 
     fn packet(&mut self, ts: f64, frame: &[u8]) {
@@ -785,6 +796,8 @@ impl Sniffer {
             (fwd, true)
         } else if self.conns.contains_key(&rev) {
             (rev, false)
+        } else if self.ssh_packet(ts, &p, payload) {
+            return;
         } else {
             // a new connection starts where a ClientHello starts: record type 22, version 3.x, msg type 1
             if payload.len() < 6 || payload[0] != 22 || payload[1] != 3 || payload[5] != 1 || self.conns.len() > 50_000 {
@@ -798,7 +811,7 @@ impl Sniffer {
         if c.done || payload.is_empty() {
             return;
         }
-        if to_server { &mut c.c2s } else { &mut c.s2c }.put_tcp(p.seq, payload);
+        if to_server { &mut c.c2s } else { &mut c.s2c }.put_tcp(p.seq, payload, starts_tls_record);
         self.progress(key);
     }
 
@@ -1010,7 +1023,7 @@ fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Resu
             }
             if s.verbose && t - last_stats > 60.0 {
                 last_stats = t;
-                eprintln!("pqsniff: {} packets, {} tracked, {} handshakes", s.pkts, s.conns.len(), s.emitted);
+                eprintln!("pqsniff: {} packets, {} tracked, {} handshakes", s.pkts, s.conns.len() + s.ssh.len(), s.emitted);
             }
             if secs > 0 && t - start > secs as f64 {
                 s.gc(f64::MAX);
@@ -1032,14 +1045,15 @@ fn now() -> f64 {
 }
 
 const HELP: &str = "\
-pqsniff — see which TLS and QUIC connections on your network are post-quantum
+pqsniff — see which TLS, QUIC and SSH connections on your network are post-quantum
 
 Reads the parts of every TLS/QUIC handshake that are still sent in the clear and
 prints one JSON line per connection: the key-exchange groups the client offered,
 the one the server chose (post-quantum or not), SNI, ALPN, JA4, and on TLS <= 1.2
 the server certificate with expiry / hostname / self-signed checks.
 QUIC (HTTP/3) is read too: its handshake packets are decrypted with the public
-Initial keys (RFC 9001). Nothing after the handshake is kept.
+Initial keys (RFC 9001). SSH on any port: the key exchange both sides settle on,
+worked out from their cleartext KEXINIT lists. Nothing after the handshake is kept.
 
 USAGE:
     pqsniff -i <interface> [options]      watch live traffic (Linux, root or CAP_NET_RAW)
@@ -1072,6 +1086,14 @@ OUTPUT (one JSON object per handshake, main fields):
                  41 weak cipher (no forward secrecy, RC4, 3DES)
     issuer_dn, subject_dn, fingerprint, not_before, not_after   (TLS <= 1.2 only)
     server_hello: false    the server never answered
+
+SSH LINES (proto: ssh):
+    client_banner, server_banner   version lines, e.g. SSH-2.0-OpenSSH_10.5
+    offered      key exchanges the client supports, in its order of preference
+    client_pq, server_pq   that side offers a post-quantum key exchange
+    chosen, pq   the key exchange used (first on the client's list the server has)
+    host_key, cipher, hmac, strict_kex (Terrapin fix), hassh, hassh_server
+    risks        25 client / 26 server offers an obsolete cipher or speaks SSH 1
 
 EXAMPLES:
     pqsniff -i eth0                           # print to the terminal
@@ -1137,7 +1159,7 @@ fn main() {
         }
         _ => Out::Stream(Box::new(std::io::stdout())),
     };
-    let mut s = Sniffer { conns: HashMap::new(), out, verbose, pkts: 0, emitted: 0 };
+    let mut s = Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out, verbose, pkts: 0, emitted: 0 };
     let r = match (read, iface) {
         (Some(f), _) => read_pcap(&f, &mut s),
         (_, Some(i)) => live(&i, secs, promisc, &mut s),
