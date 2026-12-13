@@ -1,6 +1,7 @@
 //! Tests: RFC 9001 key vectors, JA4 known answer, X.509 parsing, and end-to-end runs of
 //! synthetic packets through the sniffer (TCP split ClientHello, HelloRetryRequest, a bad
-//! TLS 1.2 certificate, and an encrypted QUIC Initial with out-of-order CRYPTO frames).
+//! TLS 1.2 certificate, an encrypted QUIC Initial with out-of-order CRYPTO frames, and SSH
+//! banners + KEXINIT: negotiation, client/server roles, a KEXINIT cut short by the filter).
 
 use super::*;
 use std::cell::RefCell;
@@ -27,7 +28,7 @@ impl Write for Buf {
 
 fn sniffer() -> (Sniffer, Buf) {
     let buf = Buf::default();
-    (Sniffer { conns: HashMap::new(), out: Out::Stream(Box::new(buf.clone())), verbose: false, pkts: 0, emitted: 0 }, buf)
+    (Sniffer { conns: HashMap::new(), ssh: HashMap::new(), out: Out::Stream(Box::new(buf.clone())), verbose: false, pkts: 0, emitted: 0 }, buf)
 }
 fn lines(b: &Buf) -> Vec<String> {
     String::from_utf8(b.0.borrow().clone()).unwrap().lines().map(String::from).collect()
@@ -358,4 +359,193 @@ fn quic_initial_out_of_order_crypto_frames() {
     for want in ["\"proto\":\"quic\"", "\"sni\":\"quic.example\"", "\"alpn\":[\"h3\"]", "\"chosen\":\"X25519MLKEM768\",\"pq\":true", "\"ja4\":\"q13d"] {
         assert!(j.contains(want), "missing {} in {}", want, j);
     }
+}
+
+// ------------------------------------------------------------------ SSH
+fn kexinit(lists: [&str; 10]) -> Vec<u8> {
+    let mut b = vec![20];
+    b.extend_from_slice(&[0x5a; 16]); // cookie
+    for l in lists {
+        b.extend_from_slice(&(l.len() as u32).to_be_bytes());
+        b.extend_from_slice(l.as_bytes());
+    }
+    b.extend_from_slice(&[0, 0, 0, 0, 0]); // first_kex_packet_follows, reserved
+    let mut pad = 8 - (5 + b.len()) % 8;
+    if pad < 4 {
+        pad += 8;
+    }
+    let mut p = ((1 + b.len() + pad) as u32).to_be_bytes().to_vec();
+    p.push(pad as u8);
+    p.extend(b);
+    p.extend(vec![0; pad]);
+    p
+}
+
+const PQ_KEX_C: &str = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ecdh-sha2-nistp256,ext-info-c,kex-strict-c-v00@openssh.com";
+const PQ_KEX_S: &str = "mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com";
+const HOSTKEYS: &str = "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256";
+const CIPHERS: &str = "chacha20-poly1305@openssh.com,aes128-ctr,aes256-gcm@openssh.com";
+const MACS: &str = "umac-64-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-256";
+
+fn lists(kex: &str, hostkeys: &str, ciphers: &str, macs: &str) -> [String; 10] {
+    let l = |s: &str| s.to_string();
+    [l(kex), l(hostkeys), l(ciphers), l(ciphers), l(macs), l(macs), l("none,zlib@openssh.com"), l("none,zlib@openssh.com"), l(""), l("")]
+}
+fn kx(l: &[String; 10]) -> Vec<u8> {
+    kexinit(std::array::from_fn(|i| l[i].as_str()))
+}
+
+/// The server's banner comes first (as with OpenSSH), then the client's; each side's segments
+/// follow on in sequence. `None` = a segment the kernel filter dropped (its sequence space is skipped).
+fn ssh_conn(s: &mut Sniffer, t: f64, cport: u16, sport: u16, client: &[Option<Vec<u8>>], server: &[Option<Vec<u8>>]) {
+    let (mut cs, mut ss) = (1000u32, 9000u32);
+    let n = client.len().max(server.len());
+    for i in 0..n {
+        if let Some(seg) = server.get(i) {
+            if let Some(b) = seg {
+                s.packet(t, &frame(SERVER, sport, CLIENT, cport, false, ss, b));
+            }
+            ss = ss.wrapping_add(seg.as_ref().map_or(1400, |b| b.len()) as u32);
+        }
+        if let Some(seg) = client.get(i) {
+            if let Some(b) = seg {
+                s.packet(t + 0.01, &frame(CLIENT, cport, SERVER, sport, false, cs, b));
+            }
+            cs = cs.wrapping_add(seg.as_ref().map_or(1400, |b| b.len()) as u32);
+        }
+    }
+}
+
+#[test]
+fn ssh_negotiation_rules() {
+    let v = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+    // first on the client's list that the server has; extension markers never win
+    assert_eq!(ssh::negotiate(&v("ext-info-c,a,b,c"), &v("c,b,ext-info-c")), Some("b"));
+    assert_eq!(ssh::negotiate(&v("a,b"), &v("c")), None);
+    assert!(ssh::is_pq("mlkem768x25519-sha256") && ssh::is_pq("sntrup761x25519-sha512@openssh.com"));
+    assert!(!ssh::is_pq("curve25519-sha256"));
+}
+
+#[test]
+fn ssh_hassh_known_answer() {
+    let l = lists("curve25519-sha256,ecdh-sha2-nistp256,ext-info-c", "ssh-ed25519", "aes128-ctr,aes256-ctr", "hmac-sha2-256,hmac-sha1");
+    let mut d = b"SSH-2.0-OpenSSH_9.6\r\n".to_vec();
+    d.extend(kx(&l));
+    let (banner, k) = ssh::parse(&d);
+    assert_eq!(banner.as_deref(), Some("SSH-2.0-OpenSSH_9.6"));
+    // md5("curve25519-sha256,ecdh-sha2-nistp256,ext-info-c;aes128-ctr,aes256-ctr;hmac-sha2-256,hmac-sha1;none,zlib@openssh.com")
+    let (mut s, out) = sniffer();
+    let srv = lists("curve25519-sha256", "ssh-ed25519", "aes128-ctr", "hmac-sha2-256");
+    ssh_conn(&mut s, 1_700_000_000.0, 50000, 22, &[Some(d.clone())], &[Some([b"SSH-2.0-OpenSSH_9.6\r\n".to_vec(), kx(&srv)].concat())]);
+    assert_eq!(k.unwrap().lists.len(), 10);
+    let l = lines(&out);
+    assert!(l[0].contains("\"hassh\":\"5a9255c58c2e312d3efeec8f02de20f0\""), "{}", l[0]);
+}
+
+#[test]
+fn ssh_post_quantum_port_22() {
+    let (mut s, out) = sniffer();
+    let c = [b"SSH-2.0-OpenSSH_10.0\r\n".to_vec(), kx(&lists(PQ_KEX_C, HOSTKEYS, CIPHERS, MACS))];
+    let sv = [b"SSH-2.0-OpenSSH_10.2 Debian\r\n".to_vec(), kx(&lists(PQ_KEX_S, "ssh-ed25519,rsa-sha2-512", CIPHERS, MACS))];
+    ssh_conn(&mut s, 1_700_000_000.0, 50000, 22, &[Some(c[0].clone()), Some(c[1].clone())], &[Some(sv[0].clone()), Some(sv[1].clone())]);
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{:?}", l);
+    let j = &l[0];
+    for want in [
+        "\"proto\":\"ssh\"",
+        "\"client\":\"192.0.2.10\",\"server\":\"198.51.100.20\",\"port\":22",
+        "\"client_banner\":\"SSH-2.0-OpenSSH_10.0\"",
+        "\"server_banner\":\"SSH-2.0-OpenSSH_10.2 Debian\"",
+        "\"offered\":[\"mlkem768x25519-sha256\",\"sntrup761x25519-sha512\",\"curve25519-sha256\",\"ecdh-sha2-nistp256\"]",
+        "\"client_pq\":true,\"server_pq\":true",
+        "\"chosen\":\"mlkem768x25519-sha256\",\"pq\":true",
+        "\"host_key\":\"ssh-ed25519\"",
+        "\"cipher\":\"chacha20-poly1305@openssh.com\"",
+        "\"strict_kex\":true",
+        "\"risks\":[]",
+    ] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+    assert!(j.contains("\"hassh\":\"") && j.contains("\"hassh_server\":\""));
+    assert!(!j.contains("\"hmac\""), "AEAD cipher: no MAC is negotiated");
+}
+
+#[test]
+fn ssh_classical_server_cbc_and_hmac() {
+    // An old server: no post-quantum kex, no strict kex, offers an obsolete cipher.
+    let (mut s, out) = sniffer();
+    let c = [b"SSH-2.0-OpenSSH_10.0\r\n".to_vec(), kx(&lists(PQ_KEX_C, HOSTKEYS, "aes128-ctr,aes256-ctr", MACS))].concat();
+    let sv = [b"SSH-2.0-OpenSSH_7.4\r\n".to_vec(), kx(&lists("curve25519-sha256,diffie-hellman-group14-sha1", "rsa-sha2-512,ssh-rsa", "aes128-ctr,3des-cbc", "hmac-sha2-256,hmac-sha1"))].concat();
+    ssh_conn(&mut s, 1_700_000_000.0, 50000, 22, &[Some(c)], &[Some(sv)]);
+    let j = &lines(&out)[0];
+    for want in [
+        "\"client_pq\":true,\"server_pq\":false",
+        "\"chosen\":\"curve25519-sha256\",\"pq\":false",
+        "\"host_key\":\"rsa-sha2-512\"",
+        "\"cipher\":\"aes128-ctr\",\"hmac\":\"hmac-sha2-256\"",
+        "\"strict_kex\":false",
+        "\"risks\":[26]",
+    ] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+}
+
+#[test]
+fn ssh_other_port_cut_kexinit_and_roles() {
+    // Port 2222, no client markers (roles from ports), and a client KEXINIT longer than one
+    // segment whose second half the filter dropped: the kex is still known, the HASSH is not.
+    let (mut s, out) = sniffer();
+    let hostkeys = (0..60).map(|i| format!("ssh-ed25519-cert-v{:02}@example.com", i)).collect::<Vec<_>>().join(",");
+    let ck = kx(&lists("sntrup761x25519-sha512,curve25519-sha256", &hostkeys, CIPHERS, MACS));
+    assert!(ck.len() > 2000);
+    let sk = kx(&lists("curve25519-sha256,sntrup761x25519-sha512", "ssh-ed25519", CIPHERS, MACS));
+    let t = 1_700_000_000.0;
+    ssh_conn(
+        &mut s,
+        t,
+        50000,
+        2222,
+        &[Some(b"SSH-2.0-PuTTY_Release_0.83\r\n".to_vec()), Some(ck[..1400].to_vec()), None],
+        &[Some(b"SSH-2.0-dropbear_2025.88\r\n".to_vec()), Some(sk)],
+    );
+    assert!(lines(&out).is_empty(), "waits for the rest of the KEXINIT");
+    s.gc(t + 4.0);
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{:?}", l);
+    let j = &l[0];
+    for want in [
+        "\"client\":\"192.0.2.10\",\"server\":\"198.51.100.20\",\"port\":2222",
+        "\"client_banner\":\"SSH-2.0-PuTTY_Release_0.83\"",
+        "\"chosen\":\"sntrup761x25519-sha512\",\"pq\":true",
+    ] {
+        assert!(j.contains(want), "missing {} in {}", want, j);
+    }
+    assert!(!j.contains("\"hassh\":") && j.contains("\"hassh_server\":"), "{}", j);
+    assert!(!j.contains("\"host_key\""), "the client's host key list was cut: {}", j);
+}
+
+#[test]
+fn ssh_server_never_answers_and_obsolete_client() {
+    let (mut s, out) = sniffer();
+    let c = [b"SSH-2.0-OldClient_1.0\r\n".to_vec(), kx(&lists("diffie-hellman-group1-sha1", "ssh-dss", "arcfour,3des-cbc", "hmac-md5"))].concat();
+    let t = 1_700_000_000.0;
+    ssh_conn(&mut s, t, 50000, 22, &[Some(c)], &[]);
+    s.gc(t + 20.0);
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{:?}", l);
+    for want in ["\"client_pq\":false", "\"server_kexinit\":false", "\"risks\":[25]"] {
+        assert!(l[0].contains(want), "missing {} in {}", want, l[0]);
+    }
+    assert!(!l[0].contains("\"chosen\""));
+}
+
+#[test]
+fn ssh_lookalike_payloads_ignored() {
+    // A KEXINIT-shaped packet with no banner before it, and text that isn't a banner.
+    let (mut s, out) = sniffer();
+    let k = kx(&lists(PQ_KEX_C, HOSTKEYS, CIPHERS, MACS));
+    s.packet(1.0, &frame(CLIENT, 50000, SERVER, 22, false, 1, &k));
+    s.packet(1.0, &frame(CLIENT, 50001, SERVER, 8080, false, 1, b"SSH-is-not-a-banner without newline"));
+    s.gc(100.0);
+    assert!(lines(&out).is_empty());
 }

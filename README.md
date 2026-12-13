@@ -4,15 +4,17 @@
 [![ci](https://github.com/xydac/pqsniff/actions/workflows/ci.yml/badge.svg)](https://github.com/xydac/pqsniff/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**See which TLS and QUIC connections on your network use post-quantum key exchange.**
+**See which TLS, QUIC and SSH connections on your network use post-quantum key exchange.**
 
 `pqsniff` is a small passive handshake logger for Linux routers (OpenWrt included) and any
 Linux box that can see your traffic. It reads the parts of every TLS and QUIC handshake that
 are still sent in the clear and writes one JSON line per connection: which key-exchange groups
 the device offered, which one the server picked, and whether that connection is protected by
-a post-quantum hybrid like `X25519MLKEM768`.
+a post-quantum hybrid like `X25519MLKEM768`. SSH gets the same treatment: from the two
+cleartext KEXINIT messages it works out the key exchange both sides settled on, such as
+`mlkem768x25519-sha256`.
 
-One static binary, about 470 KB, no libpcap, no tcpdump. On a home router it used **0.15% of
+One static binary, about 490 KB, no libpcap, no tcpdump. On a home router it used **0.15% of
 one CPU core and about 0.5 MB of memory**.
 
 ![pqsniff on a home router: share of post-quantum connections, and the live view](https://raw.githubusercontent.com/xydac/pqsniff/main/docs/pqsniff.png)
@@ -43,6 +45,31 @@ Each connection is one JSON line:
 
 (Pretty-printed here; the real output is one object per line.)
 
+An SSH connection looks like this (`chosen` and `pq` mean the same as for TLS):
+
+```json
+{
+  "t": 1797146368.949,
+  "proto": "ssh",
+  "mac": "02:00:00:00:00:0a",
+  "client": "192.0.2.10",
+  "server": "198.51.100.20",
+  "port": 22,
+  "client_banner": "SSH-2.0-OpenSSH_10.5",
+  "server_banner": "SSH-2.0-OpenSSH_10.2",
+  "hassh_server": "6265f9aee49a3276c8e013e4a4d43eb5",
+  "offered": ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "curve25519-sha256", "ecdh-sha2-nistp256"],
+  "client_pq": true,
+  "server_pq": true,
+  "chosen": "mlkem768x25519-sha256",
+  "pq": true,
+  "host_key": "ssh-ed25519",
+  "cipher": "chacha20-poly1305@openssh.com",
+  "strict_kex": true,
+  "risks": []
+}
+```
+
 ## Why
 
 "Harvest now, decrypt later" means today's recorded traffic matters once large quantum
@@ -56,7 +83,7 @@ and invisible to most flow tools.
 
 | Field | Meaning |
 |---|---|
-| `proto` | `tcp` or `quic` |
+| `proto` | `tcp` or `quic` (TLS); `ssh` (fields below) |
 | `client`, `server`, `port`, `mac` | endpoints; `mac` is the client's Ethernet address |
 | `sni`, `alpn`, `ech` | hostname asked for, application protocols, Encrypted Client Hello used |
 | `ja4` | [JA4](https://github.com/FoxIO-LLC/ja4) client fingerprint |
@@ -74,6 +101,25 @@ and invisible to most flow tools.
 Post-quantum groups recognised: `X25519MLKEM768` (0x11EC), `SecP256r1MLKEM768`,
 `SecP384r1MLKEM1024`, pure `MLKEM512/768/1024`, and the pre-standard `X25519Kyber768Draft00`
 (0x6399, still seen on older stacks; named separately).
+
+For SSH (`proto: "ssh"`), on any port:
+
+| Field | Meaning |
+|---|---|
+| `client`, `server`, `port`, `mac` | as above; who is the client comes from the KEXINIT (`ext-info-c`, `kex-strict-c-…`), else port 22, else the lower port is the server |
+| `client_banner`, `server_banner` | the version lines, e.g. `SSH-2.0-OpenSSH_10.5` |
+| `offered` | key exchanges the client supports, in its order of preference (extension markers removed) |
+| `client_pq`, `server_pq` | the client / the server offers a post-quantum key exchange |
+| `chosen`, `pq` | the key exchange both sides use (the first on the client's list that the server also lists); `null` if they have none in common |
+| `host_key`, `cipher`, `hmac` | negotiated host key type, client-to-server cipher, and MAC (only for non-AEAD ciphers) |
+| `strict_kex` | both sides use strict key exchange, the fix for the Terrapin attack |
+| `hassh`, `hassh_server` | [HASSH](https://github.com/salesforce/hassh) fingerprints (left out when that side's KEXINIT was cut, see [Limits](#limits)) |
+| `risks` | 25 client offers an obsolete cipher (arcfour, 3DES, Blowfish, CAST) or speaks SSH 1, 26 the same for the server |
+| `client_kexinit` / `server_kexinit: false` | that side's KEXINIT was never seen |
+
+Post-quantum SSH key exchanges recognised: `mlkem768x25519-sha256` (OpenSSH 9.9+, the default
+since 10.0), `sntrup761x25519-sha512` (OpenSSH 8.5+, the default from 9.0), and any other
+ML-KEM, NTRU Prime or Kyber hybrid.
 
 ## Install
 
@@ -132,7 +178,7 @@ sudo ./pqsniff -i eth0 -s 60 | jq -r --unbuffered '
   def pad(n): tostring | if length < n then . + (" " * (n - length)) else .[:n-2] + "… " end;
   def c(x): "\u001b[" + x + "m";
   (if .pq then c("1;30;42") + " PQ " else c("1;30;43") + " -- " end) + c("0") + "  "
-  + (if .proto == "quic" then c("36") else c("90") end) + (.proto | pad(5)) + c("0")
+  + (if .proto == "quic" then c("36") elif .proto == "ssh" then c("35") else c("90") end) + (.proto | pad(5)) + c("0")
   + (.client | pad(15)) + ((.sni // .server) | pad(30))
   + (if .pq then c("32") else c("33") end) + ((.chosen // "-") | pad(15)) + c("0")
   + (if .hrr then c("90") + " hrr" + c("0") else "" end)
@@ -234,7 +280,7 @@ Classic pcap with Ethernet framing (`tcpdump -w` writes it). Wireshark's pcapng:
 -i, --interface <name>   interface to watch (Linux, root or CAP_NET_RAW)
 -r, --read <file>        read a pcap file instead
 -o, --output <file>      append JSON lines to <file> (default: standard output)
--d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour (TZ from the environment)
+-d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour (TZ from the environment; SSH lines too)
 -s, --seconds <n>        stop after <n> seconds
 -P, --no-promisc         leave promiscuous mode off (routers)
 -v, --verbose            packet and handshake counters on stderr every minute
@@ -323,6 +369,16 @@ jq -r 'select(.risks | any(. == 29 or . == 30 or . == 31 or . == 32 or . == 37))
 jq -r 'select(.risks | any(. == 36 or . == 41)) | [.client, (.sni // .server), .tls, .cipher] | @tsv' $L | sort | uniq -c
 ```
 
+**Which SSH connections aren't post-quantum, and why?**
+
+```sh
+jq -r 'select(.proto == "ssh" and (.pq | not))
+       | [.client, .server, .port, .chosen, (if .client_pq then "client offers PQ" else "client has no PQ" end),
+          (if .server_pq then "server offers PQ" else "server has no PQ" end), .server_banner] | @tsv' $L | sort | uniq -c
+```
+
+**SSH without the Terrapin fix:** `jq -r 'select(.strict_kex == false) | [.client, .server, .server_banner] | @tsv' $L | sort -u`
+
 **Watch live:** the jq program from [Try it](#3-try-it) works on stored logs too: put the log
 files after it in place of the pipe.
 
@@ -341,8 +397,10 @@ are tier 3, so build with nightly and `-Zbuild-std`.
 
 - **Capture**: a Linux `AF_PACKET` socket with a classic BPF filter in the kernel. It passes TCP on
   common TLS ports (443, 853, 993, 995, 465, 5223, 8443, 8883, 9443, 4433, 10443, 5061, 6443), the
-  first segment of a TLS handshake on any other port, and only QUIC *long-header* packets on
-  UDP 443. Video streams and other bulk data never reach userspace.
+  first segment of a TLS handshake on any other port, the SSH banner and the cleartext SSH
+  KEXINIT on any port (IPv4 and IPv6), and only QUIC *long-header* packets on UDP 443. Video
+  streams, `scp` transfers and other bulk data never reach userspace. The filter is generated by
+  `contrib/gen-filter.sh`.
 - **TCP**: each direction is reassembled from the first handshake record (a post-quantum
   ClientHello is about 1.8 KB, so it spans two segments). The record layer is stripped; parsing
   stops at the first encrypted record.
@@ -356,6 +414,11 @@ are tier 3, so build with nightly and `-Zbuild-std`.
   `key_share`), version, cipher, HelloRetryRequest. On TLS 1.2 and older also the certificate and
   the ECDHE curve from ServerKeyExchange. Certificates are parsed by a small DER reader; there is
   no signature or chain validation, only what was on the wire.
+- **SSH**: each side's banner and KEXINIT are read from the start of the connection. The key
+  exchange, host key, cipher and MAC are worked out as both ends do (RFC 4253 §7.1: the first
+  algorithm on the client's list that the server also supports). The filter does not keep
+  state, so a KEXINIT longer than one segment arrives cut short; the key-exchange list comes
+  first, so the result is still known, and lists that didn't arrive whole are left out.
 - **Then it forgets**: once the ServerHello (and on TLS 1.2 the certificate) is read, the
   connection's buffers are dropped. Nothing past the handshake is stored or written.
 
@@ -376,6 +439,11 @@ are tier 3, so build with nightly and `-Zbuild-std`.
 - **JA4** matched netifyd's on the same connections, apart from netifyd writing the ALPN part as
   the first two characters (`ht` for `http/1.1`) where the spec takes the first and last (`h1`).
 
+- **SSH** against OpenSSH 10.5 talking to GitHub, recorded through a relay and replayed with
+  and without the kernel filter, over IPv4 and IPv6: `mlkem768x25519-sha256`, `ssh-ed25519`,
+  `chacha20-poly1305@openssh.com`, as `ssh -v` reported. The tests also cover a classical
+  server with an obsolete cipher, a client that never got an answer, port 2222, and a cut KEXINIT.
+
 ## Limits
 
 - Live capture is Linux only. It reads Ethernet interfaces (with one optional VLAN tag), not
@@ -386,6 +454,14 @@ are tier 3, so build with nightly and `-Zbuild-std`.
   only the first segment passes the filter).
 - QUIC over IPv6 is handled but less tested than IPv4. pcapng and Linux "any"-interface captures
   aren't read directly.
+- SSH: the filter only passes segments that *start* a KEXINIT. A modern OpenSSH client's
+  KEXINIT is about 1.7 KB, so its second segment is dropped and the client's `hassh` is
+  usually missing; the key exchange is still known. Only the first key exchange is seen
+  (rekeys are encrypted), and SSH inside a VPN or a TLS tunnel isn't visible as SSH. Between
+  two devices inside the LAN it only sees SSH whose packets pass through the machine it runs
+  on: on a router usually wired ↔ Wi-Fi and between subnets/VLANs, but not between two ports
+  of the router's switch chip or two Wi-Fi clients on the same radio. To cover those, run it
+  on the SSH servers themselves.
 - TLS 1.0 and weak-cipher flags are covered by tests but were not seen live (public test servers
   refuse modern clients).
 
