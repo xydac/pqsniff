@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Live capture on macOS and FreeBSD** (OPNsense, pfSense) through `/dev/bpf`, with the same
+  kernel filter as on Linux. Interfaces that aren't Ethernet (`lo0`, `utun*`, `pppoe0`) are
+  refused with a clear message.
+- Release binaries for FreeBSD (`x86_64-unknown-freebsd`) and macOS (`aarch64-apple-darwin`,
+  `x86_64-apple-darwin`).
+- Fix: TLS 1.3 connections were marked `resumed` whenever the server echoed the client's
+  session id, which TLS 1.3 servers do on every connection. TLS 1.3 now counts as resumed
+  only with a `pre_shared_key` in the ServerHello; TLS 1.2 keeps the session-id check.
+
 ## 0.2.0 — 2026-12-13
 
 - **SSH**: one JSON line per SSH connection (`proto: "ssh"`), on any port, IPv4 and IPv6: both

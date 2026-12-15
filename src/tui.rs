@@ -129,7 +129,7 @@ pub struct Ui {
     cached: u64,
     shown: Vec<usize>,
     stats: Stats,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")), allow(dead_code))]
     last_draw: f64,
     dirty: bool,
 }
@@ -293,7 +293,7 @@ impl Ui {
 
     /// Live mode: called often from the capture loop. Reads keys without blocking and redraws
     /// a few times a second. Returns true when the user quits.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")), allow(dead_code))]
     pub fn tick(&mut self, now: f64) -> bool {
         if self.term.is_none() {
             self.term = Term::enter();
