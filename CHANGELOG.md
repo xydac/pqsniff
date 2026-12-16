@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-15
 
 - **Live capture on macOS and FreeBSD** (OPNsense, pfSense) through `/dev/bpf`, with the same
   kernel filter as on Linux. Interfaces that aren't Ethernet (`lo0`, `utun*`, `pppoe0`) are

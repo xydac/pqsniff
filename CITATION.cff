@@ -6,8 +6,8 @@ authors:
   - family-names: Seth
     given-names: Deepak
     orcid: "https://orcid.org/0009-0007-2477-0228"
-version: 0.2.0
-date-released: 2026-12-13
+version: 0.3.0
+date-released: 2026-12-15
 license: MIT
 repository-code: "https://github.com/xydac/pqsniff"
 url: "https://xydac.com/projects/pqsniff/"
