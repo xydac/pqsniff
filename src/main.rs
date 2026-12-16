@@ -26,7 +26,7 @@ use std::io::Write;
 use std::net::IpAddr;
 
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod filter;
 mod ssh;
 mod tui;
@@ -191,21 +191,28 @@ fn parse_server_hello(body: &[u8], client_sid: &[u8]) -> Option<ServerHello> {
     let legacy = r.u16()?;
     let random = r.take(32)?;
     let sid = r.v8()?;
-    let resumed = !sid.is_empty() && sid == client_sid;
-    let mut sh = ServerHello { version: legacy, cipher: r.u16()?, hrr: random == HRR_RANDOM, resumed, ..Default::default() };
+    // TLS <= 1.2: the server echoes the client's session id to resume. TLS 1.3 echoes it on every
+    // connection (middlebox compatibility) and resumes with a pre_shared_key extension instead.
+    let echo = !sid.is_empty() && sid == client_sid;
+    let mut sh = ServerHello { version: legacy, cipher: r.u16()?, hrr: random == HRR_RANDOM, resumed: echo, ..Default::default() };
     r.u8()?;
     if r.left() == 0 {
         return Some(sh);
     }
     let mut e = Rd::new(r.v16()?);
+    let mut psk = false;
     while e.left() >= 4 {
         let typ = e.u16()?;
         let mut d = Rd::new(e.v16()?);
         match typ {
             43 => sh.version = d.u16()?,
             51 => sh.group = Some(d.u16()?), // ServerHello: group + share; HRR: group only
+            41 => psk = true,
             _ => {}
         }
+    }
+    if sh.version >= 0x0304 {
+        sh.resumed = psk;
     }
     Some(sh)
 }
@@ -994,6 +1001,50 @@ fn read_pcap(path: &str, s: &mut Sniffer) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Read timeout for the capture: the TUI redraws every 100 ms, otherwise wake once a second.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+fn read_timeout(s: &Sniffer) -> libc::timeval {
+    if matches!(s.view, View::Tui(_)) {
+        libc::timeval { tv_sec: 0, tv_usec: 100_000 }
+    } else {
+        libc::timeval { tv_sec: 1, tv_usec: 0 }
+    }
+}
+
+/// The live loop shared by every OS: `read` waits up to the read timeout and hands the frames it
+/// got to `s.packet`; between reads this ages out connections, drives the TUI and stops after `-s`.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+fn capture_loop(s: &mut Sniffer, secs: u64, mut read: impl FnMut(&mut Sniffer) -> std::io::Result<()>) -> std::io::Result<()> {
+    let tui = matches!(s.view, View::Tui(_));
+    let start = now();
+    let mut last_gc = start;
+    let mut last_stats = start;
+    loop {
+        read(s)?;
+        let t = now();
+        if t - last_gc > 5.0 {
+            s.gc(t);
+            last_gc = t;
+        }
+        if let View::Tui(ui) = &mut s.view {
+            ui.status = format!("{} packets · {} handshakes · {}s", s.pkts, s.emitted, (t - start) as u64);
+            if ui.tick(t) {
+                s.gc(f64::MAX);
+                return Ok(());
+            }
+        }
+        if s.verbose && !tui && t - last_stats > 60.0 {
+            last_stats = t;
+            eprintln!("pqsniff: {} packets, {} tracked, {} handshakes", s.pkts, s.conns.len() + s.ssh.len(), s.emitted);
+        }
+        if secs > 0 && t - start > secs as f64 {
+            s.gc(f64::MAX);
+            return Ok(());
+        }
+    }
+}
+
+/// Linux: an `AF_PACKET` socket with the classic BPF filter attached, one frame per `recv`.
 #[cfg(target_os = "linux")]
 fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Result<()> {
     use filter::FILTER;
@@ -1030,49 +1081,141 @@ fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Resu
         {
             eprintln!("pqsniff: warning: could not enable promiscuous mode: {}", std::io::Error::last_os_error());
         }
-        let tui = matches!(s.view, View::Tui(_));
-        let tv = if tui { libc::timeval { tv_sec: 0, tv_usec: 100_000 } } else { libc::timeval { tv_sec: 1, tv_usec: 0 } };
+        let tv = read_timeout(s);
         libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::timeval>() as u32);
-        let start = now();
-        let mut last_gc = start;
-        let mut last_stats = start;
         let mut buf = vec![0u8; 65536];
-        loop {
+        capture_loop(s, secs, |s| {
             let n = libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0);
-            let t = now();
             if n > 0 {
-                s.packet(t, &buf[..n as usize]);
+                s.packet(now(), &buf[..n as usize]);
             }
-            if t - last_gc > 5.0 {
-                s.gc(t);
-                last_gc = t;
-            }
-            if let View::Tui(ui) = &mut s.view {
-                ui.status = format!("{} packets · {} handshakes · {}s", s.pkts, s.emitted, (t - start) as u64);
-                if ui.tick(t) {
-                    s.gc(f64::MAX);
-                    return Ok(());
-                }
-            }
-            if s.verbose && !tui && t - last_stats > 60.0 {
-                last_stats = t;
-                eprintln!("pqsniff: {} packets, {} tracked, {} handshakes", s.pkts, s.conns.len() + s.ssh.len(), s.emitted);
-            }
-            if secs > 0 && t - start > secs as f64 {
-                s.gc(f64::MAX);
-                return Ok(());
-            }
-        }
+            Ok(())
+        })
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn live(_: &str, _: u64, _: bool, _: &mut Sniffer) -> std::io::Result<()> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "live capture is Linux only; use -r file.pcap"))
+/// macOS and FreeBSD (OPNsense, pfSense): a `/dev/bpf` device bound to the interface with the
+/// same classic BPF filter. One `read` returns a batch of frames, each behind a `bpf_hdr`.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn live(iface: &str, secs: u64, promisc: bool, s: &mut Sniffer) -> std::io::Result<()> {
+    use filter::FILTER;
+    use std::io::{Error, ErrorKind};
+    // <net/bpf.h>; libc has these for FreeBSD but not for macOS, and the layout is the same.
+    #[repr(C)]
+    struct BpfInsn { code: u16, jt: u8, jf: u8, k: u32 }
+    #[repr(C)]
+    struct BpfProgram { len: libc::c_uint, insns: *const BpfInsn }
+    // struct ifreq: the name, then a 16-byte union BIOCSETIF doesn't read.
+    #[repr(C)]
+    struct IfReq { name: [libc::c_char; 16], _union: [u8; 16] }
+    const DLT_EN10MB: libc::c_uint = 1;
+    unsafe fn ctl<T>(fd: i32, req: libc::c_ulong, arg: *const T) -> std::io::Result<()> {
+        if libc::ioctl(fd, req, arg) < 0 { Err(Error::last_os_error()) } else { Ok(()) }
+    }
+    unsafe {
+        // FreeBSD hands out a fresh device from /dev/bpf; macOS has /dev/bpf0, bpf1, … and each
+        // can be open only once, so skip the busy ones.
+        let mut fd = -1;
+        for i in -1..256 {
+            let path = std::ffi::CString::new(if i < 0 { "/dev/bpf".to_string() } else { format!("/dev/bpf{}", i) }).unwrap();
+            fd = libc::open(path.as_ptr(), libc::O_RDONLY);
+            if fd >= 0 {
+                break;
+            }
+            let e = Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EBUSY) => continue,
+                Some(libc::ENOENT) if i < 0 => continue,
+                Some(libc::EACCES) | Some(libc::EPERM) => {
+                    return Err(Error::new(e.kind(), format!("/dev/bpf: {} (run as root)", e)));
+                }
+                _ => return Err(e),
+            }
+        }
+        if fd < 0 {
+            return Err(Error::new(ErrorKind::Other, "no free /dev/bpf device"));
+        }
+        // A bigger kernel buffer than the 4 KiB default, so bursts are not dropped (the kernel caps it).
+        let blen: libc::c_uint = 1 << 20;
+        let _ = ctl(fd, libc::BIOCSBLEN, &blen);
+        if iface.len() >= 16 {
+            return Err(Error::new(ErrorKind::NotFound, "no such interface"));
+        }
+        let mut ifr: IfReq = std::mem::zeroed();
+        for (d, &c) in ifr.name.iter_mut().zip(iface.as_bytes()) {
+            *d = c as libc::c_char;
+        }
+        ctl(fd, libc::BIOCSETIF, &ifr).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENXIO) | Some(libc::EINVAL) => Error::new(ErrorKind::NotFound, "no such interface"),
+            _ => e,
+        })?;
+        // The filter and the frame parser read Ethernet headers: refuse lo0, utun*, pppoe0, …
+        let mut dlt: libc::c_uint = 0;
+        ctl(fd, libc::BIOCGDLT, &mut dlt)?;
+        if dlt != DLT_EN10MB {
+            return Err(Error::new(ErrorKind::Unsupported,
+                format!("{} is not an Ethernet interface (link type {}); pick an Ethernet or Wi-Fi one", iface, dlt)));
+        }
+        // Hand frames over as they arrive instead of when the buffer is full.
+        let on: libc::c_uint = 1;
+        ctl(fd, libc::BIOCIMMEDIATE, &on)?;
+        let insns: Vec<BpfInsn> = FILTER.iter().map(|&(code, jt, jf, k)| BpfInsn { code, jt, jf, k }).collect();
+        let prog = BpfProgram { len: insns.len() as libc::c_uint, insns: insns.as_ptr() };
+        ctl(fd, libc::BIOCSETF, &prog)?;
+        if promisc {
+            if let Err(e) = ctl(fd, libc::BIOCPROMISC as libc::c_ulong, std::ptr::null::<u8>()) {
+                eprintln!("pqsniff: warning: could not enable promiscuous mode: {}", e);
+            }
+        }
+        let tv = read_timeout(s);
+        ctl(fd, libc::BIOCSRTIMEOUT, &tv)?;
+        // A read must ask for exactly the kernel's buffer size.
+        let mut blen: libc::c_uint = 0;
+        ctl(fd, libc::BIOCGBLEN, &mut blen)?;
+        let mut buf = vec![0u8; blen as usize];
+        let r = capture_loop(s, secs, |s| {
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+            if n < 0 {
+                let e = Error::last_os_error();
+                return match e.kind() {
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock => Ok(()),
+                    _ => Err(e),
+                };
+            }
+            let t = now();
+            bpf_frames(&buf[..n as usize], |f| s.packet(t, f));
+            Ok(())
+        });
+        libc::close(fd);
+        r
+    }
 }
 
-#[cfg(target_os = "linux")]
+/// Splits one `/dev/bpf` read into frames: each is a `bpf_hdr`, the captured bytes, then padding
+/// to BPF_WORDALIGN (4 bytes on macOS, a `long` on FreeBSD).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn bpf_frames(buf: &[u8], mut f: impl FnMut(&[u8])) {
+    const ALIGN: usize = if cfg!(target_os = "macos") { 4 } else { std::mem::size_of::<libc::c_long>() };
+    let mut p = 0;
+    while p + std::mem::size_of::<libc::bpf_hdr>() <= buf.len() {
+        let h: libc::bpf_hdr = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(p) as *const libc::bpf_hdr) };
+        let start = p + h.bh_hdrlen as usize;
+        let end = start + h.bh_caplen as usize;
+        if end > buf.len() {
+            break;
+        }
+        f(&buf[start..end]);
+        p = (end + ALIGN - 1) & !(ALIGN - 1);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+fn live(_: &str, _: u64, _: bool, _: &mut Sniffer) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "live capture needs Linux, macOS or FreeBSD; use -r file.pcap"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 fn now() -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
@@ -1090,7 +1233,7 @@ Initial keys (RFC 9001). SSH on any port: the key exchange both sides settle on,
 worked out from their cleartext KEXINIT lists. Nothing after the handshake is kept.
 
 USAGE:
-    pqsniff -i <interface> [options]      watch live traffic (Linux, root or CAP_NET_RAW)
+    pqsniff -i <interface> [options]      watch live traffic (Linux, macOS, FreeBSD; as root)
     pqsniff -r <capture.pcap> [options]   read a capture file (any OS)
     pqsniff --report <logs.jsonl>...      summarize stored logs (any OS)
 
@@ -1098,7 +1241,8 @@ On a terminal it prints one colored line per connection; piped or with -o/-d it
 writes JSON lines. --tui shows a live dashboard instead.
 
 OPTIONS:
-    -i, --interface <name>   interface to watch, e.g. eth0 (OpenWrt: br-lan, the LAN bridge)
+    -i, --interface <name>   interface to watch, e.g. eth0 (OpenWrt: br-lan, the LAN bridge;
+                             OPNsense/pfSense: the LAN NIC, e.g. igb1; macOS: en0)
     -r, --read <file>        read a pcap file (Ethernet; pcapng: convert with `editcap -F pcap`)
     -o, --output <file>      append JSON lines to <file> (default: standard output)
     -d, --dir <dir>          write <dir>/tls-YYYYmmdd-HH.jsonl, one file per local hour

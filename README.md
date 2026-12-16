@@ -6,8 +6,8 @@
 
 **See which TLS, QUIC and SSH connections on your network use post-quantum key exchange.**
 
-`pqsniff` is a small passive handshake logger for Linux routers (OpenWrt included) and any
-Linux box that can see your traffic. It reads the parts of every TLS and QUIC handshake that
+`pqsniff` is a small passive handshake logger for Linux routers (OpenWrt included), FreeBSD
+firewalls (OPNsense, pfSense) and any Linux, FreeBSD or macOS machine that can see your traffic. It reads the parts of every TLS and QUIC handshake that
 are still sent in the clear and writes one JSON line per connection: which key-exchange groups
 the device offered, which one the server picked, and whether that connection is protected by
 a post-quantum hybrid like `X25519MLKEM768`. SSH gets the same treatment: from the two
@@ -125,7 +125,7 @@ ML-KEM, NTRU Prime or Kyber hybrid.
 
 ### 1. Get the binary
 
-**With Rust installed** (any Linux, or macOS for reading pcap files):
+**With Rust installed** (Linux, macOS, FreeBSD):
 
 ```sh
 cargo install pqsniff
@@ -140,6 +140,9 @@ for your CPU (`uname -m`):
 | `armv7l` | `pqsniff-armv7-unknown-linux-musleabihf` |
 | `armv6l` (Raspberry Pi 1, Zero, Zero W) | `pqsniff-arm-unknown-linux-musleabihf` |
 | `x86_64` | `pqsniff-x86_64-unknown-linux-musl` |
+| `amd64` on FreeBSD (OPNsense, pfSense) | `pqsniff-x86_64-unknown-freebsd` |
+| `arm64` on macOS | `pqsniff-aarch64-apple-darwin` |
+| `x86_64` on macOS | `pqsniff-x86_64-apple-darwin` |
 | `mips`, `mipsel` | build from source, see [Build](#build) |
 
 ```sh
@@ -149,7 +152,9 @@ curl -LO https://github.com/xydac/pqsniff/releases/latest/download/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS && chmod +x pqsniff-$T && mv pqsniff-$T pqsniff
 ```
 
-They are static binaries: no libraries to install. Routers without `curl` or HTTPS tools:
+The Linux ones are static binaries: no libraries to install. On macOS check the download with
+`shasum -a 256 -c --ignore-missing SHA256SUMS`; on FreeBSD and OPNsense use `fetch -o pqsniff-$T <url>`
+if `curl` is missing. Routers without `curl` or HTTPS tools:
 download on your computer and copy it over (`scp -O pqsniff root@router:/usr/bin/`).
 
 ### 2. Pick the interface
@@ -160,6 +165,11 @@ Use the interface that carries your LAN traffic, usually the one holding your LA
 - a Linux box on a switch mirror (SPAN) port, or a Linux firewall: `eth0` (or `enp1s0`, …)
 - **OpenWrt: `br-lan`**, the LAN bridge. There `eth0` is often the raw switch port, whose
   frames carry switch tags pqsniff can't read.
+- **OPNsense / pfSense**: the LAN network card, e.g. `igb1`, `em1` or `vtnet1` (the device
+  name is under Interfaces → Assignments, or in `ifconfig`). A VLAN works too (`vlan0.10`).
+  Not `pppoe0`, `wg0` or `enc0`: pqsniff reads Ethernet interfaces only.
+- **macOS**: `en0` (Wi-Fi or Ethernet; `networksetup -listallhardwareports` shows which).
+  Capture needs `sudo`.
 
 It has to sit where the traffic passes. A laptop on Wi-Fi only sees its own connections.
 pqsniff puts the interface into promiscuous mode for its own socket (undone when it exits),
@@ -310,7 +320,7 @@ Classic pcap with Ethernet framing (`tcpdump -w` writes it). Wireshark's pcapng:
 ### Options
 
 ```
--i, --interface <name>   interface to watch (Linux, root or CAP_NET_RAW)
+-i, --interface <name>   interface to watch (Linux: root or CAP_NET_RAW; macOS, FreeBSD: root)
 -r, --read <file>        read a pcap file instead
 -R, --report <files>     dashboard over stored logs (plain text when piped)
 -o, --output <file>      append JSON lines to <file>
@@ -388,11 +398,14 @@ cargo build --release --target aarch64-unknown-linux-musl     # also armv7-/arm-
 
 Static musl binaries link with the bundled `rust-lld` (`.cargo/config.toml`), so no cross C
 toolchain is needed: `rustup target add <target>` is enough. MIPS routers: Rust's MIPS targets
-are tier 3, so build with nightly and `-Zbuild-std`.
+are tier 3, so build with nightly and `-Zbuild-std`. FreeBSD from another OS:
+`cross build --release --target x86_64-unknown-freebsd` ([cross](https://github.com/cross-rs/cross),
+needs Docker); on FreeBSD itself a plain `cargo build --release`.
 
 ## How it works
 
-- **Capture**: a Linux `AF_PACKET` socket with a classic BPF filter in the kernel. It passes TCP on
+- **Capture**: on Linux an `AF_PACKET` socket, on macOS and FreeBSD a `/dev/bpf` device, both
+  with the same classic BPF filter in the kernel. It passes TCP on
   common TLS ports (443, 853, 993, 995, 465, 5223, 8443, 8883, 9443, 4433, 10443, 5061, 6443), the
   first segment of a TLS handshake on any other port, the SSH banner and the cleartext SSH
   KEXINIT on any port (IPv4 and IPv6), and only QUIC *long-header* packets on UDP 443. Video
@@ -443,8 +456,8 @@ are tier 3, so build with nightly and `-Zbuild-std`.
 
 ## Limits
 
-- Live capture is Linux only. It reads Ethernet interfaces (with one optional VLAN tag), not
-  VPN or PPP ones.
+- Live capture works on Linux, macOS and FreeBSD (OPNsense, pfSense). It reads Ethernet
+  interfaces (with one optional VLAN tag), not VPN, PPP or loopback ones.
 - Routers with hardware flow offload normally still pass the first packets of a connection to
   the CPU, so handshakes are seen, but this depends on the chip.
 - Certificates are only visible on TLS 1.2 and older, and only on the listed ports (elsewhere

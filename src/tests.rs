@@ -124,7 +124,8 @@ fn client_hello(sni: &str, groups: &[u16], shares: &[(u16, usize)], versions: &[
 fn server_hello(tls13: bool, hrr: bool, cipher: u16, share: Option<(u16, usize)>) -> Vec<u8> {
     let mut b = vec![3, 3];
     b.extend(if hrr { HRR_RANDOM } else { [5u8; 32] });
-    b.extend(v8(&[8u8; 32])); // a different session id: not a resumption
+    // TLS 1.3 echoes the client's session id on every connection; on 1.2 a different one = no resumption.
+    b.extend(v8(&[if tls13 { 9u8 } else { 8 }; 32]));
     b.extend(cipher.to_be_bytes());
     b.push(0);
     let mut e = vec![];
@@ -613,4 +614,82 @@ fn view_lines_and_report() {
     for want in ["2 connections", "Post-quantum", " 50%", "example.com", "198.51.100.20:22", "OpenSSH_7.4", "old server cipher", "1 connections with problems"] {
         assert!(r.contains(want), "missing {} in\n{}", want, r);
     }
+}
+
+#[test]
+fn resumption_tls12_echo_tls13_psk() {
+    let sid = [9u8; 32];
+    let body = |sh: Vec<u8>| sh[4..].to_vec();
+    // TLS 1.3 full handshake: the echoed session id alone is not a resumption.
+    let full = parse_server_hello(&body(server_hello(true, false, 0x1301, Some((0x11ec, 1120)))), &sid).unwrap();
+    assert!(!full.resumed && full.version == 0x0304);
+    // TLS 1.3 with pre_shared_key (41, selected identity 0) is.
+    let mut b = vec![3, 3];
+    b.extend([5u8; 32]);
+    b.extend(v8(&sid));
+    b.extend(0x1301u16.to_be_bytes());
+    b.push(0);
+    let mut e = ext(43, &[3, 4]);
+    e.extend(ext(51, &[0, 0x1d, 0, 2, 1, 2]));
+    e.extend(ext(41, &[0, 0]));
+    b.extend(v16(&e));
+    assert!(parse_server_hello(&b, &sid).unwrap().resumed);
+    // TLS 1.2: echoing the client's session id is a resumption; another id is not.
+    let mut b12 = vec![3, 3];
+    b12.extend([5u8; 32]);
+    b12.extend(v8(&sid));
+    b12.extend(0xc02bu16.to_be_bytes());
+    b12.push(0);
+    assert!(parse_server_hello(&b12, &sid).unwrap().resumed);
+    assert!(!parse_server_hello(&body(server_hello(false, false, 0xc02b, None)), &sid).unwrap().resumed);
+}
+
+/// One `/dev/bpf` read holding frames of odd lengths (so padding follows them), a header length
+/// that leaves the frame unaligned like the kernel does for Ethernet, and a cut-off last frame.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[test]
+fn bpf_read_buffer_split() {
+    let align = if cfg!(target_os = "macos") { 4 } else { std::mem::size_of::<libc::c_long>() };
+    let hdrlen = std::mem::size_of::<libc::bpf_hdr>() + 2;
+    let mut buf = Vec::new();
+    let frames: [&[u8]; 3] = [&[1; 61], &[2; 3], &[3; 40]];
+    for (i, f) in frames.iter().enumerate() {
+        let p = buf.len();
+        let mut h: libc::bpf_hdr = unsafe { std::mem::zeroed() };
+        h.bh_caplen = f.len() as u32;
+        h.bh_datalen = f.len() as u32;
+        h.bh_hdrlen = hdrlen as u16;
+        buf.resize(p + hdrlen, 0);
+        unsafe { std::ptr::write_unaligned(buf.as_mut_ptr().add(p) as *mut libc::bpf_hdr, h) };
+        buf.extend_from_slice(f);
+        if i < 2 {
+            buf.resize((buf.len() + align - 1) / align * align, 0xee);
+        }
+    }
+    buf.truncate(buf.len() - 1);
+    let mut got = Vec::new();
+    bpf_frames(&buf, |f| got.push(f.to_vec()));
+    assert_eq!(got, vec![vec![1; 61], vec![2; 3]]);
+
+    // Frames from the read go through the normal pipeline: a whole TLS 1.3 handshake.
+    let (c, sv) = ([192, 0, 2, 10], [198, 51, 100, 20]);
+    let ch = record(22, &client_hello("example.com", &[0x11ec, 0x1d], &[(0x11ec, 1216)], &[0x0304], &["h2"]));
+    let sh = record(22, &server_hello(true, false, 0x1301, Some((0x11ec, 1120))));
+    let mut buf = Vec::new();
+    for f in [frame(c, 50000, sv, 443, false, 1, &ch), frame(sv, 443, c, 50000, false, 1, &sh)] {
+        let mut h: libc::bpf_hdr = unsafe { std::mem::zeroed() };
+        h.bh_caplen = f.len() as u32;
+        h.bh_hdrlen = hdrlen as u16;
+        let p = buf.len();
+        buf.resize(p + hdrlen, 0);
+        unsafe { std::ptr::write_unaligned(buf.as_mut_ptr().add(p) as *mut libc::bpf_hdr, h) };
+        buf.extend_from_slice(&f);
+        buf.resize((buf.len() + align - 1) / align * align, 0);
+    }
+    let (mut s, out) = sniffer();
+    bpf_frames(&buf, |f| s.packet(1.0, f));
+    s.gc(f64::MAX);
+    let l = lines(&out);
+    assert_eq!(l.len(), 1, "{:?}", l);
+    assert!(l[0].contains("\"pq\":true") && l[0].contains("\"sni\":\"example.com\""), "{}", l[0]);
 }

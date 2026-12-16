@@ -1,7 +1,7 @@
 
 ### Downloads
 
-Static binaries, no dependencies. Pick by `uname -m`:
+Linux builds are static, no dependencies. Pick by `uname -m`:
 
 | `uname -m` | file |
 |---|---|
@@ -9,6 +9,8 @@ Static binaries, no dependencies. Pick by `uname -m`:
 | `armv7l` | `pqsniff-armv7-unknown-linux-musleabihf` |
 | `armv6l` (Raspberry Pi 1, Zero, Zero W) | `pqsniff-arm-unknown-linux-musleabihf` |
 | `x86_64` | `pqsniff-x86_64-unknown-linux-musl` |
+| `amd64` on FreeBSD (OPNsense, pfSense) | `pqsniff-x86_64-unknown-freebsd` |
+| `arm64` / `x86_64` on macOS | `pqsniff-aarch64-apple-darwin` / `pqsniff-x86_64-apple-darwin` |
 
 ```sh
 T=aarch64-unknown-linux-musl
